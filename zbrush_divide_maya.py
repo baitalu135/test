@@ -22,6 +22,7 @@ What it does:
   ZDiv management group.
 - Keep Previous SDiv Levels can be disabled to reduce memory and scene weight.
 - Crease selected edges with a Maya crease value and a ZBrush-like CreaseLvl.
+- Select all creased edges on the selected mesh.
 - Feature-aware decimation protects high-curvature silhouette features while
   reducing flatter areas first.
 - Smart Remesh uses Maya Retopologize to rebuild the mesh while preserving
@@ -363,6 +364,29 @@ def uncrease_selected_edges():
         if previous_selection:
             cmds.select(previous_selection, replace=True)
     _refresh_ui()
+
+
+def select_creased_edges():
+    node = _selected_transform()
+    if om is None:
+        raise RuntimeError("maya.api.OpenMaya が使えないためCreaseエッジを取得できません。")
+
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    edge_ids, crease_values = mesh_fn.getCreaseEdges()
+    edges = [
+        "{0}.e[{1}]".format(node, int(edge_id))
+        for edge_id, value in zip(edge_ids, crease_values)
+        if float(value) > 0.0
+    ]
+
+    if not edges:
+        cmds.select(node, replace=True)
+        cmds.warning("選択モデルにCrease設定されたエッジはありません。")
+        return []
+
+    cmds.select(edges, replace=True)
+    return edges
 
 
 def set_crease_level(crease_level):
@@ -899,6 +923,10 @@ def show():
     )
     cmds.button(label="Uncrease Selected", command=lambda *_: _run(uncrease_selected_edges))
     cmds.setParent("..")
+    cmds.button(
+        label="Select Creased Edges",
+        command=lambda *_: _run(select_creased_edges),
+    )
     cmds.setParent("..")
     cmds.setParent("..")
 
