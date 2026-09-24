@@ -17,16 +17,15 @@ What it does:
 - Smt OFF uses Maya polySmooth continuity 0.0 and preserves hard edges.
 - Lower/Higher/SDiv switch visibility between stored mesh levels.
 - Delete Lower/Delete Higher remove stored levels around the active level.
+- Commit Current SDiv removes level-history meshes while optionally retaining
+  the original lowest level as a hidden pre-Divide model, then removes the
+  ZDiv management group.
 - Keep Previous SDiv Levels can be disabled to reduce memory and scene weight.
 - Crease selected edges with a Maya crease value and a ZBrush-like CreaseLvl.
-- Dynamic Subdiv uses Maya Smooth Mesh Preview.
-- Apply Dynamic Subdiv converts the preview to real polygons when Maya supports it.
 - Feature-aware decimation protects high-curvature silhouette features while
   reducing flatter areas first.
-- Smart Remesh uses Maya Retopologize to rebuild the mesh as mostly uniform quads
-  while preserving silhouette features.
-- Smart Panel Remesh simplifies hard-surface dense meshes into large panels while
-  preserving bevel/silhouette loops.
+- Smart Remesh uses Maya Retopologize to rebuild the mesh while preserving
+  silhouette features, with quad or triangle output.
 
 Limitations:
 - This is a practical Maya approximation, not ZBrush's internal sculpting
@@ -37,7 +36,6 @@ Limitations:
 import time
 
 import maya.cmds as cmds
-import maya.mel as mel
 try:
     import maya.api.OpenMaya as om
 except Exception:
@@ -49,13 +47,11 @@ ATTR_ASSET_ID = "zdivAssetId"
 ATTR_LEVEL = "zdivLevel"
 ATTR_GROUP = "zdivGroup"
 ATTR_CREASE_LEVEL = "zdivCreaseLevel"
-ATTR_DYNAMIC_LEVEL = "zdivDynamicLevel"
 ZDIV_ATTRS = (
     ATTR_ASSET_ID,
     ATTR_LEVEL,
     ATTR_GROUP,
     ATTR_CREASE_LEVEL,
-    ATTR_DYNAMIC_LEVEL,
 )
 
 
@@ -222,7 +218,6 @@ def initialize_selected():
     _ensure_int_attr(node, ATTR_LEVEL, 1)
     _ensure_string_attr(node, ATTR_GROUP, group)
     _ensure_int_attr(node, ATTR_CREASE_LEVEL, 0)
-    _ensure_int_attr(node, ATTR_DYNAMIC_LEVEL, 2)
     cmds.rename(node, "{0}_SDiv01".format(short))
     node = _long_name("{0}|{1}_SDiv01".format(group, short))
 
@@ -347,14 +342,6 @@ def crease_selected_edges(crease_value=10.0, crease_level=2):
     except Exception as exc:
         raise RuntimeError("MayaのpolyCreaseに失敗しました: {0}".format(exc))
 
-    # Hard edges give classic polySmooth a practical way to protect creased edges.
-    previous_selection = cmds.ls(selection=True, long=True) or []
-    try:
-        cmds.select(edges, replace=True)
-        cmds.polySoftEdge(angle=0, constructionHistory=False)
-    finally:
-        if previous_selection:
-            cmds.select(previous_selection, replace=True)
     _refresh_ui()
 
 
@@ -382,62 +369,6 @@ def set_crease_level(crease_level):
     node = _selected_transform()
     _ensure_int_attr(node, ATTR_CREASE_LEVEL, int(crease_level))
     _refresh_ui()
-
-
-def set_dynamic_subdiv(enabled=True, level=2):
-    node = _selected_transform()
-    level = max(0, int(level))
-    _ensure_int_attr(node, ATTR_DYNAMIC_LEVEL, level)
-
-    for shape in _mesh_shapes(node):
-        if _has_attr(shape, "displaySmoothMesh"):
-            cmds.setAttr("{0}.displaySmoothMesh".format(shape), 2 if enabled else 0)
-        if _has_attr(shape, "smoothLevel"):
-            cmds.setAttr("{0}.smoothLevel".format(shape), level)
-        if _has_attr(shape, "renderSmoothLevel"):
-            cmds.setAttr("{0}.renderSmoothLevel".format(shape), level)
-        if _has_attr(shape, "useSmoothPreviewForRender"):
-            cmds.setAttr("{0}.useSmoothPreviewForRender".format(shape), bool(enabled))
-    _refresh_ui()
-
-
-def apply_dynamic_subdiv():
-    node = _selected_transform()
-    level = _get_int_attr(node, ATTR_DYNAMIC_LEVEL) or 1
-    previous_selection = cmds.ls(selection=True, long=True) or []
-
-    cmds.undoInfo(openChunk=True)
-    cmds.refresh(suspend=True)
-    try:
-        cmds.select(node, replace=True)
-        try:
-            mel.eval("performSmoothMeshPreviewToPolygon 0;")
-        except Exception:
-            cmds.polySmooth(
-                node,
-                divisions=max(1, int(level)),
-                continuity=1.0,
-                keepBorder=True,
-                keepHardEdge=True,
-                keepSelectionBorder=False,
-                keepTessellation=True,
-                constructionHistory=False,
-            )
-
-        node = _selected_transform()
-        for shape in _mesh_shapes(node):
-            if _has_attr(shape, "displaySmoothMesh"):
-                cmds.setAttr("{0}.displaySmoothMesh".format(shape), 0)
-        cmds.select(node, replace=True)
-        _refresh_ui()
-    finally:
-        cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
-        if previous_selection and cmds.objExists(previous_selection[0].split(".", 1)[0]):
-            try:
-                cmds.select(previous_selection, replace=True)
-            except Exception:
-                pass
 
 
 def _strip_zdiv_attrs(node):
@@ -494,16 +425,6 @@ def _feature_edges_by_normal_angle(node, sensitivity=0.55):
         edge_iter.next()
 
     return protected
-
-
-def analyze_feature_edges(sensitivity=0.55):
-    node = _selected_transform()
-    edges = _feature_edges_by_normal_angle(node, sensitivity)
-    if not edges:
-        cmds.warning("保護対象の特徴エッジは見つかりませんでした。")
-        return []
-    cmds.select(edges, replace=True)
-    return edges
 
 
 def _protect_feature_edges(edges, preserve_strength=1.0):
@@ -632,25 +553,6 @@ def feature_aware_decimate(
         cmds.undoInfo(closeChunk=True)
 
 
-def set_decimation_preset(reduce_percent):
-    if _ui_exists("zdivDecimatePercentSlider"):
-        cmds.floatSliderGrp("zdivDecimatePercentSlider", edit=True, value=float(reduce_percent))
-
-
-def _retopo_settings_for_mode(mode, topology_regular, face_uniformity, anisotropy):
-    if mode == "Hard Surface":
-        return {
-            "topologyRegularity": 0.9 if topology_regular is None else float(topology_regular),
-            "faceUniformity": 0.85 if face_uniformity is None else float(face_uniformity),
-            "anisotropy": 0.1 if anisotropy is None else float(anisotropy),
-        }
-    return {
-        "topologyRegularity": 0.35 if topology_regular is None else float(topology_regular),
-        "faceUniformity": 0.2 if face_uniformity is None else float(face_uniformity),
-        "anisotropy": 0.65 if anisotropy is None else float(anisotropy),
-    }
-
-
 def _run_poly_retopo(
     node,
     target_faces=5000,
@@ -690,19 +592,23 @@ def _run_poly_retopo(
 
 
 def smart_remesh(
-    mode="Organic",
+    output_topology="Quads",
     target_faces=5000,
     tolerance=10,
     sensitivity=0.55,
     preserve_features=True,
     duplicate_before=True,
-    topology_regular=None,
-    face_uniformity=None,
-    anisotropy=None,
+    topology_regular=0.35,
+    face_uniformity=0.2,
+    anisotropy=0.65,
     target_edge_deviation=0.2929,
 ):
     source = _selected_transform()
-    settings = _retopo_settings_for_mode(mode, topology_regular, face_uniformity, anisotropy)
+    output_topology = output_topology or "Quads"
+    target_faces = max(1, int(target_faces))
+    retopo_target_faces = target_faces
+    if output_topology == "Triangles":
+        retopo_target_faces = max(1, (target_faces + 1) // 2)
 
     cmds.undoInfo(openChunk=True)
     cmds.refresh(suspend=True)
@@ -722,12 +628,12 @@ def smart_remesh(
 
         _run_poly_retopo(
             target,
-            target_faces=target_faces,
+            target_faces=retopo_target_faces,
             tolerance=tolerance,
             preserve_hard_edges=preserve_features,
-            topology_regular=settings["topologyRegularity"],
-            face_uniformity=settings["faceUniformity"],
-            anisotropy=settings["anisotropy"],
+            topology_regular=topology_regular,
+            face_uniformity=face_uniformity,
+            anisotropy=anisotropy,
             target_edge_deviation=target_edge_deviation,
         )
 
@@ -736,6 +642,8 @@ def smart_remesh(
             if selected_after:
                 target = selected_after[0].split(".", 1)[0]
         if cmds.objExists(target):
+            if output_topology == "Triangles":
+                cmds.polyTriangulate(target, constructionHistory=False)
             cmds.delete(target, constructionHistory=True)
             cmds.select(target, replace=True)
         _refresh_ui()
@@ -743,62 +651,6 @@ def smart_remesh(
     finally:
         cmds.refresh(suspend=False)
         cmds.undoInfo(closeChunk=True)
-
-
-def smart_panel_remesh(
-    reduce_percent=92.0,
-    sensitivity=0.55,
-    preserve_strength=1.0,
-    duplicate_before=True,
-    keep_uv_border=True,
-    keep_border=True,
-):
-    source = _selected_transform()
-
-    cmds.undoInfo(openChunk=True)
-    cmds.refresh(suspend=True)
-    try:
-        if duplicate_before:
-            base = source.split("|")[-1]
-            target = cmds.duplicate(source, name="{0}_SMART_PANEL".format(base))[0]
-            target = _long_name(target)
-            _strip_zdiv_attrs(target)
-        else:
-            target = source
-
-        _clear_all_creases_and_hard_edges(target)
-        feature_edges = _feature_edges_by_normal_angle(target, sensitivity)
-        _protect_feature_edges(feature_edges, preserve_strength)
-
-        _run_poly_reduce(
-            target,
-            "Percentage",
-            reduce_percent,
-            0,
-            0,
-            preserve_topology=False,
-            keep_border=keep_border,
-            keep_uv_border=keep_uv_border,
-            keep_hard_edge=True,
-            keep_crease_edge=True,
-            preserve_strength=preserve_strength,
-        )
-
-        try:
-            cmds.delete(target, constructionHistory=True)
-        except Exception:
-            pass
-        cmds.select(target, replace=True)
-        _refresh_ui()
-        return target
-    finally:
-        cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
-
-
-def set_smart_remesh_preset(target_faces):
-    if _ui_exists("zdivSmartTargetFacesField"):
-        cmds.intFieldGrp("zdivSmartTargetFacesField", edit=True, value1=int(target_faces))
 
 
 def lower_res():
@@ -836,6 +688,70 @@ def delete_higher():
     _refresh_ui()
 
 
+def commit_current_sdiv(keep_pre_divide=False):
+    state = current_state()
+    asset_id = state["asset_id"]
+    active_level = state["active_level"]
+    active_node = state["active_node"]
+    group = _group_for(active_node)
+    group_parent = None
+    if group:
+        parents = cmds.listRelatives(group, parent=True, fullPath=True) or []
+        group_parent = parents[0] if parents else None
+
+    lower_levels = [item for item in state["levels"] if item[0] < active_level]
+    pre_divide_node = lower_levels[0][1] if keep_pre_divide and lower_levels else None
+    keep_nodes = {active_node}
+    if pre_divide_node:
+        keep_nodes.add(pre_divide_node)
+
+    to_delete = [
+        node
+        for _, node in state["levels"]
+        if node not in keep_nodes and cmds.objExists(node)
+    ]
+
+    cmds.undoInfo(openChunk=True)
+    cmds.refresh(suspend=True)
+    try:
+        if to_delete:
+            cmds.delete(to_delete)
+        if pre_divide_node and cmds.objExists(pre_divide_node):
+            _strip_zdiv_attrs(pre_divide_node)
+            cmds.setAttr("{0}.visibility".format(pre_divide_node), False)
+
+        if group and cmds.objExists(group):
+            remaining_children = cmds.listRelatives(
+                group,
+                children=True,
+                type="transform",
+                fullPath=True,
+            ) or []
+            if remaining_children:
+                if group_parent and cmds.objExists(group_parent):
+                    cmds.parent(remaining_children, group_parent)
+                else:
+                    cmds.parent(remaining_children, world=True)
+            cmds.delete(group)
+
+        active_matches = [
+            node
+            for level, node in _levels_for_asset(asset_id)
+            if level == active_level
+        ]
+        if not active_matches:
+            raise RuntimeError("確定後のSDivモデルが見つかりません。")
+        active_node = active_matches[0]
+        _ensure_string_attr(active_node, ATTR_GROUP, "")
+        cmds.setAttr("{0}.visibility".format(active_node), True)
+        cmds.select(active_node, replace=True)
+        _refresh_ui()
+        return active_node
+    finally:
+        cmds.refresh(suspend=False)
+        cmds.undoInfo(closeChunk=True)
+
+
 def _ui_exists(name):
     try:
         return cmds.control(name, exists=True)
@@ -862,11 +778,8 @@ def _refresh_ui():
             enable=state["max_level"] > state["min_level"],
         )
         crease_level = _get_int_attr(state["active_node"], ATTR_CREASE_LEVEL) or 0
-        dynamic_level = _get_int_attr(state["active_node"], ATTR_DYNAMIC_LEVEL) or 2
         if _ui_exists("zdivCreaseLevelSlider"):
             cmds.intSliderGrp("zdivCreaseLevelSlider", edit=True, value=crease_level)
-        if _ui_exists("zdivDynamicLevelSlider"):
-            cmds.intSliderGrp("zdivDynamicLevelSlider", edit=True, value=dynamic_level)
     except Exception as exc:
         cmds.text("zdivStatusText", edit=True, label=str(exc))
 
@@ -875,13 +788,26 @@ def show():
     if cmds.window(WINDOW_NAME, exists=True):
         cmds.deleteUI(WINDOW_NAME)
 
-    cmds.window(WINDOW_NAME, title="ZBrush Divide for Maya", sizeable=False)
-    cmds.columnLayout(adjustableColumn=True, rowSpacing=8, columnOffset=("both", 10))
+    cmds.window(
+        WINDOW_NAME,
+        title="ZBrush Divide for Maya",
+        sizeable=True,
+        widthHeight=(440, 480),
+    )
+    cmds.scrollLayout(childResizable=True, horizontalScrollBarThickness=0)
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6, columnOffset=("both", 8))
 
+    # Divide / SDiv
+    cmds.frameLayout(
+        label="Divide / SDiv",
+        collapsable=True,
+        collapse=False,
+        marginWidth=8,
+        marginHeight=8,
+    )
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     cmds.text("zdivStatusText", label="メッシュを選択して Initialize")
     cmds.button(label="Initialize Selected as SDiv 1", command=lambda *_: _run(initialize_selected))
-
-    cmds.separator(height=8, style="in")
     cmds.checkBox("zdivSmoothCheck", label="Smt: Smooth Divide", value=True)
     cmds.checkBox("zdivKeepPreviousCheck", label="Keep Previous SDiv Levels", value=True)
     cmds.button(
@@ -894,13 +820,10 @@ def show():
             )
         ),
     )
-
-    cmds.separator(height=8, style="in")
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(150, 150))
+    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(200, 200))
     cmds.button(label="Lower Res", command=lambda *_: _run(lower_res))
     cmds.button(label="Higher Res", command=lambda *_: _run(higher_res))
     cmds.setParent("..")
-
     cmds.intSliderGrp(
         "zdivSlider",
         label="SDiv",
@@ -911,15 +834,37 @@ def show():
         enable=False,
         changeCommand=lambda value: _run(lambda: set_sdiv(value)),
     )
-
-    cmds.separator(height=8, style="in")
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(150, 150))
+    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(200, 200))
     cmds.button(label="Delete Lower", command=lambda *_: _run(delete_lower))
     cmds.button(label="Delete Higher", command=lambda *_: _run(delete_higher))
     cmds.setParent("..")
+    cmds.separator(height=6, style="in")
+    cmds.checkBox(
+        "zdivKeepPreDivideCheck",
+        label="Keep Pre-Divide Model (Hidden)",
+        value=False,
+    )
+    cmds.button(
+        label="Commit Current SDiv",
+        height=30,
+        command=lambda *_: _run(
+            lambda: commit_current_sdiv(
+                cmds.checkBox("zdivKeepPreDivideCheck", query=True, value=True)
+            )
+        ),
+    )
+    cmds.setParent("..")
+    cmds.setParent("..")
 
-    cmds.separator(height=8, style="in")
-    cmds.text(label="Crease", align="left")
+    # Crease
+    cmds.frameLayout(
+        label="Crease",
+        collapsable=True,
+        collapse=True,
+        marginWidth=8,
+        marginHeight=8,
+    )
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     cmds.floatSliderGrp(
         "zdivCreaseValueSlider",
         label="Value",
@@ -942,7 +887,7 @@ def show():
         value=2,
         changeCommand=lambda value: _run(lambda: set_crease_level(value)),
     )
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(150, 150))
+    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(200, 200))
     cmds.button(
         label="Crease Selected Edges",
         command=lambda *_: _run(
@@ -954,35 +899,18 @@ def show():
     )
     cmds.button(label="Uncrease Selected", command=lambda *_: _run(uncrease_selected_edges))
     cmds.setParent("..")
-
-    cmds.separator(height=8, style="in")
-    cmds.text(label="Dynamic Subdiv", align="left")
-    cmds.intSliderGrp(
-        "zdivDynamicLevelSlider",
-        label="Level",
-        field=True,
-        minValue=0,
-        maxValue=6,
-        fieldMinValue=0,
-        fieldMaxValue=12,
-        value=2,
-    )
-    cmds.rowLayout(numberOfColumns=3, adjustableColumn=1, columnWidth3=(100, 100, 140))
-    cmds.button(
-        label="Enable",
-        command=lambda *_: _run(
-            lambda: set_dynamic_subdiv(
-                True,
-                cmds.intSliderGrp("zdivDynamicLevelSlider", query=True, value=True),
-            )
-        ),
-    )
-    cmds.button(label="Disable", command=lambda *_: _run(lambda: set_dynamic_subdiv(False, 0)))
-    cmds.button(label="Apply Dynamic Subdiv", command=lambda *_: _run(apply_dynamic_subdiv))
+    cmds.setParent("..")
     cmds.setParent("..")
 
-    cmds.separator(height=8, style="in")
-    cmds.text(label="Feature Aware Decimation", align="left")
+    # Feature-aware polygon reduction
+    cmds.frameLayout(
+        label="Feature Aware Decimation",
+        collapsable=True,
+        collapse=True,
+        marginWidth=8,
+        marginHeight=8,
+    )
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     cmds.optionMenu("zdivDecimateModeMenu", label="Mode")
     cmds.menuItem(label="Percentage")
     cmds.menuItem(label="Target Vertices")
@@ -1022,27 +950,12 @@ def show():
         value=1.0,
         precision=2,
     )
-    cmds.rowLayout(numberOfColumns=4, adjustableColumn=1, columnWidth4=(75, 75, 75, 75))
-    cmds.button(label="Light", command=lambda *_: _run(lambda: set_decimation_preset(30.0)))
-    cmds.button(label="Medium", command=lambda *_: _run(lambda: set_decimation_preset(60.0)))
-    cmds.button(label="Heavy", command=lambda *_: _run(lambda: set_decimation_preset(85.0)))
-    cmds.button(label="Extreme", command=lambda *_: _run(lambda: set_decimation_preset(95.0)))
-    cmds.setParent("..")
     cmds.checkBox("zdivDecimateDuplicateCheck", label="Duplicate Before Decimate", value=True)
     cmds.checkBox("zdivPreserveTopologyCheck", label="Preserve Topology", value=True)
     cmds.checkBox("zdivKeepBorderCheck", label="Keep Mesh Border", value=True)
     cmds.checkBox("zdivKeepUvBorderCheck", label="Keep UV Border", value=True)
     cmds.checkBox("zdivKeepHardEdgeCheck", label="Keep Hard Edge", value=True)
     cmds.checkBox("zdivKeepCreaseEdgeCheck", label="Keep Crease Edge", value=True)
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(150, 150))
-    cmds.button(
-        label="Analyze Features",
-        command=lambda *_: _run(
-            lambda: analyze_feature_edges(
-                cmds.floatSliderGrp("zdivFeatureSensitivitySlider", query=True, value=True)
-            )
-        ),
-    )
     cmds.button(
         label="Decimate Feature Aware",
         command=lambda *_: _run(
@@ -1063,13 +976,21 @@ def show():
         ),
     )
     cmds.setParent("..")
+    cmds.setParent("..")
 
-    cmds.separator(height=8, style="in")
-    cmds.text(label="Smart Remesh", align="left")
-    cmds.optionMenu("zdivSmartModeMenu", label="Mode")
-    cmds.menuItem(label="Organic")
-    cmds.menuItem(label="Hard Surface")
-    cmds.intFieldGrp("zdivSmartTargetFacesField", label="Target Quads", value1=5000)
+    # Smart retopology with quad or triangle output
+    cmds.frameLayout(
+        label="Smart Remesh",
+        collapsable=True,
+        collapse=True,
+        marginWidth=8,
+        marginHeight=8,
+    )
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
+    cmds.optionMenu("zdivSmartTopologyMenu", label="Output")
+    cmds.menuItem(label="Quads")
+    cmds.menuItem(label="Triangles")
+    cmds.intFieldGrp("zdivSmartTargetFacesField", label="Target Polygons", value1=5000)
     cmds.intSliderGrp(
         "zdivSmartToleranceSlider",
         label="Tolerance %",
@@ -1135,39 +1056,14 @@ def show():
         value=0.2929,
         precision=3,
     )
-    cmds.floatSliderGrp(
-        "zdivSmartPanelReduceSlider",
-        label="Panel Reduce %",
-        field=True,
-        minValue=50.0,
-        maxValue=98.0,
-        fieldMinValue=0.0,
-        fieldMaxValue=99.5,
-        value=92.0,
-        precision=1,
-    )
-    cmds.rowLayout(numberOfColumns=4, adjustableColumn=1, columnWidth4=(75, 75, 75, 75))
-    cmds.button(label="1k", command=lambda *_: _run(lambda: set_smart_remesh_preset(1000)))
-    cmds.button(label="5k", command=lambda *_: _run(lambda: set_smart_remesh_preset(5000)))
-    cmds.button(label="10k", command=lambda *_: _run(lambda: set_smart_remesh_preset(10000)))
-    cmds.button(label="25k", command=lambda *_: _run(lambda: set_smart_remesh_preset(25000)))
-    cmds.setParent("..")
     cmds.checkBox("zdivSmartDuplicateCheck", label="Duplicate Before Smart Remesh", value=True)
     cmds.checkBox("zdivSmartPreserveFeaturesCheck", label="Preserve Silhouette Features", value=True)
-    cmds.rowLayout(numberOfColumns=3, adjustableColumn=1, columnWidth3=(130, 130, 130))
     cmds.button(
-        label="Preview Feature Edges",
-        command=lambda *_: _run(
-            lambda: analyze_feature_edges(
-                cmds.floatSliderGrp("zdivSmartSensitivitySlider", query=True, value=True)
-            )
-        ),
-    )
-    cmds.button(
-        label="Smart Remesh Quads",
+        label="Smart Remesh",
+        height=32,
         command=lambda *_: _run(
             lambda: smart_remesh(
-                cmds.optionMenu("zdivSmartModeMenu", query=True, value=True),
+                cmds.optionMenu("zdivSmartTopologyMenu", query=True, value=True),
                 cmds.intFieldGrp("zdivSmartTargetFacesField", query=True, value1=True),
                 cmds.intSliderGrp("zdivSmartToleranceSlider", query=True, value=True),
                 cmds.floatSliderGrp("zdivSmartSensitivitySlider", query=True, value=True),
@@ -1180,26 +1076,8 @@ def show():
             )
         ),
     )
-    cmds.button(
-        label="Smart Panel Remesh",
-        command=lambda *_: _run(
-            lambda: smart_panel_remesh(
-                cmds.floatSliderGrp("zdivSmartPanelReduceSlider", query=True, value=True),
-                cmds.floatSliderGrp("zdivSmartSensitivitySlider", query=True, value=True),
-                1.0,
-                cmds.checkBox("zdivSmartDuplicateCheck", query=True, value=True),
-                True,
-                True,
-            )
-        ),
-    )
     cmds.setParent("..")
-
-    cmds.separator(height=8, style="none")
-    cmds.text(
-        label="Note: Smart Panel Remesh removes flat-area loops and preserves bevel/silhouette features.",
-        align="left",
-    )
+    cmds.setParent("..")
 
     cmds.showWindow(WINDOW_NAME)
     _refresh_ui()
