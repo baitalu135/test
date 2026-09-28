@@ -12,6 +12,7 @@ How to use:
 
 What it does:
 - Tags the selected polygon mesh as SDiv level 1.
+- Recreates a missing ZDiv group when an already-tagged committed mesh is initialized again.
 - Divide creates a new higher-resolution mesh level.
 - Smt ON uses Maya polySmooth continuity 1.0 and allows hard edges to smooth.
 - Smt OFF uses Maya polySmooth continuity 0.0 and preserves hard edges.
@@ -19,7 +20,7 @@ What it does:
 - Delete Lower/Delete Higher remove stored levels around the active level.
 - Commit Current SDiv removes level-history meshes while optionally retaining
   the original lowest level as a hidden pre-Divide model, then removes the
-  ZDiv management group.
+  ZDiv management group and resets the committed mesh to SDiv level 1.
 - Keep Previous SDiv Levels can be disabled to reduce memory and scene weight.
 - Crease selected edges with a Maya crease value and a ZBrush-like CreaseLvl.
 - Select all creased edges on the selected mesh.
@@ -27,6 +28,10 @@ What it does:
   reducing flatter areas first.
 - Smart Remesh uses Maya Retopologize to rebuild the mesh while preserving
   silhouette features, with quad or triangle output.
+- Smart Remesh automatically limits processing to selected faces and locks the
+  shared boundary; object selection processes the complete mesh.
+- Optimize Planar Topology removes redundant coplanar edges, triangulates any
+  resulting n-gons, and merges compatible triangle pairs back into quads.
 
 Limitations:
 - This is a practical Maya approximation, not ZBrush's internal sculpting
@@ -44,6 +49,7 @@ except Exception:
 
 
 WINDOW_NAME = "zbrushDivideForMayaWindow"
+DIVIDE_WARNING_FACES = 2000000
 ATTR_ASSET_ID = "zdivAssetId"
 ATTR_LEVEL = "zdivLevel"
 ATTR_GROUP = "zdivGroup"
@@ -54,6 +60,24 @@ ZDIV_ATTRS = (
     ATTR_GROUP,
     ATTR_CREASE_LEVEL,
 )
+
+_OPERATION_STARTED = False
+_SMART_COUNT_STATE = {
+    "current": None,
+    "target": 5000,
+    "result": None,
+    "scope": "No mesh selected",
+}
+
+
+def _open_operation_chunk(name):
+    global _OPERATION_STARTED
+    cmds.undoInfo(openChunk=True, chunkName="ZDivTool_{0}".format(name))
+    _OPERATION_STARTED = True
+
+
+def _close_operation_chunk():
+    cmds.undoInfo(closeChunk=True)
 
 
 def _long_name(node):
@@ -134,7 +158,7 @@ def _clear_all_creases_and_hard_edges(node):
     previous_selection = cmds.ls(selection=True, long=True) or []
     try:
         try:
-            cmds.polyCrease(edges, value=0.0)
+            cmds.polyCrease(edges, value=0.0, constructionHistory=False)
         except Exception:
             pass
         cmds.select(edges, replace=True)
@@ -142,6 +166,85 @@ def _clear_all_creases_and_hard_edges(node):
     finally:
         if previous_selection:
             cmds.select(previous_selection, replace=True)
+
+
+def _point_key(point):
+    return (
+        round(float(point.x), 6),
+        round(float(point.y), 6),
+        round(float(point.z), 6),
+    )
+
+
+def _edge_geometry_key(point_a, point_b):
+    endpoints = sorted((_point_key(point_a), _point_key(point_b)))
+    return tuple(endpoints)
+
+
+def _capture_authored_edge_state(node):
+    if om is None:
+        return {}
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    edge_iter = om.MItMeshEdge(dag_path)
+    points = mesh_fn.getPoints(om.MSpace.kObject)
+    try:
+        crease_ids, crease_values = mesh_fn.getCreaseEdges()
+    except Exception:
+        crease_ids, crease_values = [], []
+    crease_by_id = {
+        int(edge_id): float(value)
+        for edge_id, value in zip(crease_ids, crease_values)
+    }
+    state = {}
+    while not edge_iter.isDone():
+        edge_id = int(edge_iter.index())
+        try:
+            smooth = bool(mesh_fn.isEdgeSmooth(edge_id))
+        except Exception:
+            smooth = True
+        crease = crease_by_id.get(edge_id, 0.0)
+        if not smooth or crease > 0.0:
+            key = _edge_geometry_key(
+                points[edge_iter.vertexId(0)],
+                points[edge_iter.vertexId(1)],
+            )
+            state[key] = {"hard": not smooth, "crease": crease}
+        edge_iter.next()
+    return state
+
+
+def _restore_authored_edge_state(node, state):
+    _clear_all_creases_and_hard_edges(node)
+    if not state or om is None:
+        return
+
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    edge_iter = om.MItMeshEdge(dag_path)
+    points = mesh_fn.getPoints(om.MSpace.kObject)
+    node_name = _long_name(node)
+    hard_edges = []
+    crease_edges = []
+    while not edge_iter.isDone():
+        edge_id = int(edge_iter.index())
+        key = _edge_geometry_key(
+            points[edge_iter.vertexId(0)],
+            points[edge_iter.vertexId(1)],
+        )
+        authored = state.get(key)
+        if authored:
+            component = "{0}.e[{1}]".format(node_name, edge_id)
+            if authored["hard"]:
+                hard_edges.append(component)
+            if authored["crease"] > 0.0:
+                crease_edges.append((component, authored["crease"]))
+        edge_iter.next()
+
+    if hard_edges:
+        cmds.polySoftEdge(hard_edges, angle=0, constructionHistory=False)
+    for component, crease_value in crease_edges:
+        cmds.polyCrease(component, value=crease_value, constructionHistory=False)
 
 
 def _asset_id_for(node):
@@ -198,12 +301,65 @@ def _unique_asset_id():
     return "zdiv_{0}".format(int(time.time() * 1000))
 
 
+def _face_count(node):
+    try:
+        return max(0, int(cmds.polyEvaluate(node, face=True)))
+    except Exception:
+        return 0
+
+
+def _estimated_divide_face_count(node):
+    if om is not None:
+        try:
+            mesh_fn = om.MFnMesh(_dag_path_for_mesh(node))
+            return max(0, int(mesh_fn.numFaceVertices))
+        except Exception:
+            pass
+    return _face_count(node) * 4
+
+
+def _confirm_heavy_divide(node):
+    estimated = _estimated_divide_face_count(node)
+    if estimated < DIVIDE_WARNING_FACES or cmds.about(batch=True):
+        return estimated
+    choice = cmds.confirmDialog(
+        title="Heavy Divide",
+        message=(
+            "Divide後のフェース数は約 {0:,} です。\n"
+            "処理時間とメモリ使用量が大きくなる可能性があります。"
+        ).format(estimated),
+        button=["Continue", "Cancel"],
+        defaultButton="Cancel",
+        cancelButton="Cancel",
+        dismissString="Cancel",
+    )
+    if choice != "Continue":
+        raise RuntimeError("Divideをキャンセルしました。")
+    return estimated
+
+
 def initialize_selected():
     node = _selected_transform()
     asset_id = _asset_id_for(node)
 
     if asset_id:
-        return asset_id, _level_for(node) or 1, node
+        level = _level_for(node) or 1
+        existing_group = _group_for(node)
+        if existing_group:
+            return asset_id, level, node
+
+        short = node.split("|")[-1]
+        base_name = short.rsplit("_SDiv", 1)[0]
+        parent = cmds.listRelatives(node, parent=True, fullPath=True) or []
+        group = cmds.group(empty=True, name="{0}_ZDiv".format(base_name))
+        if parent:
+            group = cmds.parent(group, parent[0])[0]
+        group = _long_name(group)
+        node = cmds.parent(node, group)[0]
+        node = _long_name(node)
+        _ensure_string_attr(node, ATTR_GROUP, group)
+        cmds.select(node, replace=True)
+        return asset_id, level, node
 
     asset_id = _unique_asset_id()
     short = node.split("|")[-1]
@@ -246,10 +402,12 @@ def _set_active_level(asset_id, target_level):
     return target_node
 
 
-def current_state():
+def current_state(initialize_if_missing=True):
     node = _selected_transform()
     asset_id = _asset_id_for(node)
     if not asset_id:
+        if not initialize_if_missing:
+            return None
         asset_id, _, node = initialize_selected()
 
     active = _active_level_node(asset_id)
@@ -268,10 +426,21 @@ def current_state():
 
 
 def divide(smooth=True, keep_previous=True):
-    asset_id, _, node = initialize_selected()
-    state = current_state()
+    preview_node = _selected_transform()
+    if _asset_id_for(preview_node):
+        preview_state = current_state(initialize_if_missing=False)
+        if preview_state:
+            preview_node = preview_state["levels"][-1][1]
+    _confirm_heavy_divide(preview_node)
 
-    cmds.undoInfo(openChunk=True)
+    _open_operation_chunk("Divide")
+    try:
+        asset_id, _, node = initialize_selected()
+        state = current_state()
+    except Exception:
+        _close_operation_chunk()
+        raise
+
     cmds.refresh(suspend=True)
     try:
         if state["active_level"] != state["max_level"]:
@@ -328,7 +497,7 @@ def divide(smooth=True, keep_previous=True):
         return duplicate
     finally:
         cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
+        _close_operation_chunk()
 
 
 def crease_selected_edges(crease_value=10.0, crease_level=2):
@@ -356,13 +525,6 @@ def uncrease_selected_edges():
     except Exception as exc:
         raise RuntimeError("MayaのpolyCrease解除に失敗しました: {0}".format(exc))
 
-    previous_selection = cmds.ls(selection=True, long=True) or []
-    try:
-        cmds.select(edges, replace=True)
-        cmds.polySoftEdge(angle=180, constructionHistory=False)
-    finally:
-        if previous_selection:
-            cmds.select(previous_selection, replace=True)
     _refresh_ui()
 
 
@@ -440,10 +602,13 @@ def _feature_edges_by_normal_angle(node, sensitivity=0.55):
         edge_index = edge_iter.index()
         faces = edge_iter.getConnectedFaces()
         if len(faces) == 2:
-            normal_a = mesh_fn.getPolygonNormal(faces[0], om.MSpace.kWorld)
-            normal_b = mesh_fn.getPolygonNormal(faces[1], om.MSpace.kWorld)
-            if normal_a.angle(normal_b) >= threshold_radians:
-                protected.append("{0}.e[{1}]".format(node_name, edge_index))
+            try:
+                normal_a = mesh_fn.getPolygonNormal(faces[0], om.MSpace.kWorld)
+                normal_b = mesh_fn.getPolygonNormal(faces[1], om.MSpace.kWorld)
+                if normal_a.angle(normal_b) >= threshold_radians:
+                    protected.append("{0}.e[{1}]".format(node_name, edge_index))
+            except Exception:
+                pass
         elif len(faces) < 2:
             protected.append("{0}.e[{1}]".format(node_name, edge_index))
         edge_iter.next()
@@ -463,12 +628,17 @@ def _protect_feature_edges(edges, preserve_strength=1.0):
         cmds.polySoftEdge(angle=0, constructionHistory=False)
         if crease_value > 0.0:
             try:
-                cmds.polyCrease(edges, value=crease_value)
+                cmds.polyCrease(edges, value=crease_value, constructionHistory=False)
             except Exception:
                 pass
     finally:
         if previous_selection:
             cmds.select(previous_selection, replace=True)
+
+
+def _exception_text(exc):
+    message = str(exc).strip()
+    return message if message else type(exc).__name__
 
 
 def _run_poly_reduce(
@@ -541,7 +711,7 @@ def feature_aware_decimate(
 ):
     source = _selected_transform()
 
-    cmds.undoInfo(openChunk=True)
+    _open_operation_chunk("Decimate")
     cmds.refresh(suspend=True)
     try:
         if duplicate_before:
@@ -552,6 +722,7 @@ def feature_aware_decimate(
         else:
             target = source
 
+        authored_edge_state = _capture_authored_edge_state(target)
         feature_edges = _feature_edges_by_normal_angle(target, sensitivity)
         _protect_feature_edges(feature_edges, preserve_strength)
 
@@ -568,13 +739,14 @@ def feature_aware_decimate(
             keep_crease_edge=keep_crease_edge,
             preserve_strength=preserve_strength,
         )
+        _restore_authored_edge_state(target, authored_edge_state)
 
         cmds.select(target, replace=True)
         _refresh_ui()
         return target
     finally:
         cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
+        _close_operation_chunk()
 
 
 def _run_poly_retopo(
@@ -612,7 +784,339 @@ def _run_poly_retopo(
             "targetFaceCountTolerance": max(1, int(tolerance)),
             "constructionHistory": False,
         }
-        return cmds.polyRetopo(node, **fallback)
+        try:
+            return cmds.polyRetopo(node, **fallback)
+        except Exception:
+            if not preserve_hard_edges:
+                raise
+
+            # Some meshes make Maya's Retopologize fail internally when hard-edge
+            # preservation is enabled. Keep the operation usable as a last resort.
+            cmds.warning(
+                "Mayaが特徴エッジ保護付きRetopologizeを処理できなかったため、"
+                "形状投影を維持した通常モードで再試行します。"
+            )
+            fallback["preserveHardEdges"] = False
+            return cmds.polyRetopo(node, **fallback)
+
+
+def _selected_face_indices(node):
+    selected = cmds.ls(selection=True, flatten=True, long=True) or []
+    faces = cmds.filterExpand(selected, selectionMask=34, fullPath=True) or []
+    node = _long_name(node)
+    indices = []
+    for face in faces:
+        component_node = face.split(".", 1)[0]
+        if cmds.nodeType(component_node) == "mesh":
+            parents = cmds.listRelatives(component_node, parent=True, fullPath=True) or []
+            if not parents:
+                continue
+            component_node = parents[0]
+        component_node = _long_name(component_node)
+        if component_node != node:
+            continue
+        index_text = face.rsplit("[", 1)[-1].rstrip("]")
+        indices.append(int(index_text))
+    return sorted(set(indices))
+
+
+def _selected_region_boundary_points(node, face_ids):
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    selected_faces = set(face_ids)
+    polygon_iter = om.MItMeshPolygon(dag_path)
+    edge_iter = om.MItMeshEdge(dag_path)
+    edge_ids = set()
+
+    for face_id in face_ids:
+        polygon_iter.setIndex(face_id)
+        edge_ids.update(polygon_iter.getEdges())
+
+    boundary_vertices = set()
+    for edge_id in edge_ids:
+        edge_iter.setIndex(edge_id)
+        connected_faces = set(edge_iter.getConnectedFaces())
+        if len(connected_faces) < 2 or not connected_faces.issubset(selected_faces):
+            boundary_vertices.add(edge_iter.vertexId(0))
+            boundary_vertices.add(edge_iter.vertexId(1))
+
+    points = mesh_fn.getPoints(om.MSpace.kObject)
+    return {vertex_id: om.MPoint(points[vertex_id]) for vertex_id in boundary_vertices}
+
+
+def _restore_boundary_points(node, boundary_points):
+    if not boundary_points:
+        return
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    points = mesh_fn.getPoints(om.MSpace.kObject)
+    used_vertex_ids = set()
+    for vertex_id, point in boundary_points.items():
+        matched_id = None
+        if vertex_id < len(points) and vertex_id not in used_vertex_ids:
+            if (points[vertex_id] - point).length() <= 0.000001:
+                matched_id = vertex_id
+        if matched_id is None:
+            best_distance = None
+            for candidate_id, candidate_point in enumerate(points):
+                if candidate_id in used_vertex_ids:
+                    continue
+                distance = (candidate_point - point).length()
+                if best_distance is None or distance < best_distance:
+                    best_distance = distance
+                    matched_id = candidate_id
+        if matched_id is not None:
+            points[matched_id] = point
+            used_vertex_ids.add(matched_id)
+    mesh_fn.setPoints(points, om.MSpace.kObject)
+
+
+def _selected_faces_area(node, face_ids):
+    dag_path = _dag_path_for_mesh(node)
+    polygon_iter = om.MItMeshPolygon(dag_path)
+    area = 0.0
+    for face_id in face_ids:
+        polygon_iter.setIndex(face_id)
+        area += polygon_iter.getArea(om.MSpace.kObject)
+    return area
+
+
+def _run_selected_face_remesh(node, face_ids, output_topology, target_faces):
+    if not face_ids:
+        raise RuntimeError("Smart Remeshを実行するフェースを選択してください。")
+
+    boundary_points = _selected_region_boundary_points(node, face_ids)
+    selected_area = max(0.000001, _selected_faces_area(node, face_ids))
+    target_faces = max(1, int(target_faces))
+    triangle_target = target_faces * 2 if output_topology == "Quads" else target_faces
+    max_edge_length = max(
+        0.000001,
+        (4.0 * selected_area / (1.7320508075688772 * triangle_target)) ** 0.5,
+    )
+    components = ["{0}.f[{1}]".format(node, face_id) for face_id in face_ids]
+
+    cmds.select(components, replace=True)
+    try:
+        cmds.polyRemesh(
+            components,
+            maxEdgeLength=max_edge_length,
+            collapseThreshold=20.0,
+            smoothStrength=0.0,
+            interpolationType=2,
+            tessellateBorders=False,
+            constructionHistory=False,
+        )
+    except Exception:
+        cmds.polyRemesh(
+            components,
+            refineThreshold=max_edge_length,
+            reduceThreshold=20.0,
+            smoothStrength=0.0,
+            interpolationType=2,
+            tessellateBorders=False,
+            constructionHistory=False,
+        )
+
+    _restore_boundary_points(node, boundary_points)
+    remeshed_faces = cmds.filterExpand(
+        cmds.ls(selection=True, flatten=True, long=True) or [],
+        selectionMask=34,
+        fullPath=True,
+    ) or []
+    if output_topology == "Quads" and remeshed_faces:
+        cmds.polyQuad(
+            remeshed_faces,
+            angle=180.0,
+            keepGroupBorder=True,
+            keepHardEdges=True,
+            keepTextureBorders=True,
+            constructionHistory=False,
+        )
+        _restore_boundary_points(node, boundary_points)
+
+
+def _polygon_count(node, output_topology, face_ids=None):
+    if om is None:
+        raise RuntimeError("maya.api.OpenMaya が使えないためポリゴン数を取得できません。")
+
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    if output_topology != "Triangles":
+        return len(face_ids) if face_ids is not None else int(mesh_fn.numPolygons)
+
+    polygon_iter = om.MItMeshPolygon(dag_path)
+    if face_ids is not None:
+        triangle_count = 0
+        for face_id in face_ids:
+            polygon_iter.setIndex(face_id)
+            triangle_count += int(polygon_iter.numTriangles())
+        return triangle_count
+
+    triangle_counts, _ = mesh_fn.getTriangles()
+    return int(sum(triangle_counts))
+
+
+def _smart_target_polygon_count(node, output_topology):
+    face_ids = _selected_face_indices(node)
+    return _polygon_count(
+        node,
+        output_topology,
+        face_ids=face_ids if face_ids else None,
+    )
+
+
+def _smart_topology_mode():
+    if _ui_exists("zdivSmartTopologyMenu"):
+        return cmds.optionMenu("zdivSmartTopologyMenu", query=True, value=True)
+    return "Quads"
+
+
+def _refresh_smart_count_text():
+    if not _ui_exists("zdivSmartCountText"):
+        return
+    current = _SMART_COUNT_STATE["current"]
+    result = _SMART_COUNT_STATE["result"]
+    target = _SMART_COUNT_STATE["target"]
+    current_text = "-" if current is None else "{0:,}".format(current)
+    result_text = "-" if result is None else "{0:,}".format(result)
+    reduction_text = ""
+    if current and result is not None:
+        reduction = (1.0 - (float(result) / float(current))) * 100.0
+        reduction_text = "   Change: {0:+.1f}%".format(-reduction)
+    cmds.text(
+        "zdivSmartCountText",
+        edit=True,
+        label="Current: {0}   Target: {1:,}   Result: {2}{3}".format(
+            current_text,
+            int(target),
+            result_text,
+            reduction_text,
+        ),
+    )
+
+
+def _refresh_smart_context_ui():
+    if not cmds.window(WINDOW_NAME, exists=True):
+        return
+
+    partial = False
+    try:
+        source = _selected_transform()
+        face_ids = _selected_face_indices(source)
+        partial = bool(face_ids)
+        mode = _smart_topology_mode()
+        _SMART_COUNT_STATE["scope"] = (
+            "Selected Faces: {0}".format(len(face_ids)) if partial else "Whole Mesh"
+        )
+        detected_current = _polygon_count(
+            source,
+            mode,
+            face_ids=face_ids if partial else None,
+        )
+        if _SMART_COUNT_STATE["result"] is None:
+            _SMART_COUNT_STATE["current"] = detected_current
+    except Exception:
+        _SMART_COUNT_STATE["scope"] = "No mesh selected"
+        _SMART_COUNT_STATE["current"] = None
+
+    if _ui_exists("zdivSmartScopeText"):
+        cmds.text(
+            "zdivSmartScopeText",
+            edit=True,
+            label="Target: {0}".format(_SMART_COUNT_STATE["scope"]),
+        )
+    advanced_controls = (
+        "zdivSmartToleranceSlider",
+        "zdivSmartSensitivitySlider",
+        "zdivSmartRegularitySlider",
+        "zdivSmartUniformitySlider",
+        "zdivSmartAnisotropySlider",
+        "zdivSmartEdgeDeviationSlider",
+        "zdivSmartPreserveFeaturesCheck",
+    )
+    for control in advanced_controls:
+        if _ui_exists(control):
+            try:
+                cmds.control(control, edit=True, enable=not partial)
+            except Exception:
+                pass
+    if _ui_exists("zdivSmartTargetFacesField"):
+        _SMART_COUNT_STATE["target"] = max(
+            1,
+            cmds.intFieldGrp(
+                "zdivSmartTargetFacesField",
+                query=True,
+                value1=True,
+            ),
+        )
+    _refresh_smart_count_text()
+
+
+def calculate_smart_target_polygons(output_topology="Quads"):
+    global _SMART_COUNT_STATE
+    source = _selected_transform()
+    count = max(1, _smart_target_polygon_count(source, output_topology))
+    if _ui_exists("zdivSmartTargetFacesField"):
+        cmds.intFieldGrp(
+            "zdivSmartTargetFacesField",
+            edit=True,
+            value1=count,
+        )
+    _SMART_COUNT_STATE["current"] = count
+    _SMART_COUNT_STATE["target"] = count
+    _SMART_COUNT_STATE["result"] = None
+    _refresh_smart_context_ui()
+    return count
+
+
+def adjust_smart_target_polygons(percent):
+    if not _ui_exists("zdivSmartTargetFacesField"):
+        raise RuntimeError("Smart RemeshのTarget Polygons UIが見つかりません。")
+    current = cmds.intFieldGrp(
+        "zdivSmartTargetFacesField",
+        query=True,
+        value1=True,
+    )
+    adjusted = max(1, int(round(float(current) * (1.0 + float(percent) / 100.0))))
+    cmds.intFieldGrp(
+        "zdivSmartTargetFacesField",
+        edit=True,
+        value1=adjusted,
+    )
+    _SMART_COUNT_STATE["target"] = adjusted
+    _SMART_COUNT_STATE["result"] = None
+    _refresh_smart_count_text()
+    return adjusted
+
+
+def _smart_target_field_changed(*_):
+    if not _ui_exists("zdivSmartTargetFacesField"):
+        return
+    _SMART_COUNT_STATE["target"] = max(
+        1,
+        cmds.intFieldGrp(
+            "zdivSmartTargetFacesField",
+            query=True,
+            value1=True,
+        ),
+    )
+    _SMART_COUNT_STATE["result"] = None
+    _refresh_smart_count_text()
+
+
+def _smart_topology_changed(*_):
+    try:
+        calculate_smart_target_polygons(_smart_topology_mode())
+    except Exception:
+        _SMART_COUNT_STATE["result"] = None
+        _refresh_smart_context_ui()
+
+
+def _selection_changed():
+    if _OPERATION_STARTED:
+        return
+    _SMART_COUNT_STATE["result"] = None
+    _refresh_ui()
 
 
 def smart_remesh(
@@ -628,13 +1132,23 @@ def smart_remesh(
     target_edge_deviation=0.2929,
 ):
     source = _selected_transform()
+    selected_face_ids = _selected_face_indices(source)
+    selected_faces_only = bool(selected_face_ids)
     output_topology = output_topology or "Quads"
     target_faces = max(1, int(target_faces))
+    _SMART_COUNT_STATE["current"] = _polygon_count(
+        source,
+        output_topology,
+        face_ids=selected_face_ids if selected_faces_only else None,
+    )
+    _SMART_COUNT_STATE["target"] = target_faces
+    _SMART_COUNT_STATE["result"] = None
+    _refresh_smart_count_text()
     retopo_target_faces = target_faces
     if output_topology == "Triangles":
         retopo_target_faces = max(1, (target_faces + 1) // 2)
 
-    cmds.undoInfo(openChunk=True)
+    _open_operation_chunk("SmartRemesh")
     cmds.refresh(suspend=True)
     try:
         if duplicate_before:
@@ -645,21 +1159,69 @@ def smart_remesh(
         else:
             target = source
 
-        if preserve_features:
-            _clear_all_creases_and_hard_edges(target)
-            feature_edges = _feature_edges_by_normal_angle(target, sensitivity)
-            _protect_feature_edges(feature_edges, 1.0)
+        if selected_faces_only:
+            _run_selected_face_remesh(
+                target,
+                selected_face_ids,
+                output_topology,
+                target_faces,
+            )
+            result_face_ids = _selected_face_indices(target)
+            _SMART_COUNT_STATE["result"] = _polygon_count(
+                target,
+                output_topology,
+                face_ids=result_face_ids if result_face_ids else None,
+            )
+            try:
+                cmds.delete(target, constructionHistory=True)
+            except Exception:
+                pass
+            if result_face_ids:
+                cmds.select(
+                    ["{0}.f[{1}]".format(target, face_id) for face_id in result_face_ids],
+                    replace=True,
+                )
+            else:
+                cmds.select(target, replace=True)
+            _refresh_ui()
+            return target
 
-        _run_poly_retopo(
-            target,
-            target_faces=retopo_target_faces,
-            tolerance=tolerance,
-            preserve_hard_edges=preserve_features,
-            topology_regular=topology_regular,
-            face_uniformity=face_uniformity,
-            anisotropy=anisotropy,
-            target_edge_deviation=target_edge_deviation,
-        )
+        authored_edge_state = None
+        if preserve_features:
+            try:
+                authored_edge_state = _capture_authored_edge_state(target)
+            except Exception as exc:
+                cmds.warning(
+                    "エッジ状態を保存できないため、既存ハードエッジのみを保護します: {0}".format(
+                        _exception_text(exc)
+                    )
+                )
+            if authored_edge_state is not None:
+                try:
+                    feature_edges = _feature_edges_by_normal_angle(target, sensitivity)
+                    _protect_feature_edges(feature_edges, 1.0)
+                except Exception as exc:
+                    cmds.warning(
+                        "特徴エッジの一時設定をスキップします: {0}".format(
+                            _exception_text(exc)
+                        )
+                    )
+
+        try:
+            _run_poly_retopo(
+                target,
+                target_faces=retopo_target_faces,
+                tolerance=tolerance,
+                preserve_hard_edges=preserve_features,
+                topology_regular=topology_regular,
+                face_uniformity=face_uniformity,
+                anisotropy=anisotropy,
+                target_edge_deviation=target_edge_deviation,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Maya Retopologizeに失敗しました: {0}".format(_exception_text(exc))
+            )
 
         if not cmds.objExists(target):
             selected_after = cmds.ls(selection=True, long=True) or []
@@ -669,12 +1231,161 @@ def smart_remesh(
             if output_topology == "Triangles":
                 cmds.polyTriangulate(target, constructionHistory=False)
             cmds.delete(target, constructionHistory=True)
+            if preserve_features and authored_edge_state is not None:
+                try:
+                    _restore_authored_edge_state(target, authored_edge_state)
+                except Exception as exc:
+                    cmds.warning(
+                        "Smart Remeshは完了しましたが、元のエッジ状態を完全には復元できませんでした: {0}".format(
+                            _exception_text(exc)
+                        )
+                    )
+            _SMART_COUNT_STATE["result"] = _polygon_count(target, output_topology)
             cmds.select(target, replace=True)
+        _refresh_smart_count_text()
         _refresh_ui()
         return target
     finally:
         cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
+        _close_operation_chunk()
+
+
+def _coplanar_internal_edges(node, angle_tolerance_degrees=0.1):
+    if om is None:
+        raise RuntimeError("maya.api.OpenMaya が使えないため平面エッジを解析できません。")
+
+    tolerance_radians = max(0.0, float(angle_tolerance_degrees)) * 3.141592653589793 / 180.0
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    edge_iter = om.MItMeshEdge(dag_path)
+    node_name = _long_name(node)
+    removable = []
+
+    while not edge_iter.isDone():
+        faces = edge_iter.getConnectedFaces()
+        if len(faces) == 2:
+            normal_a = mesh_fn.getPolygonNormal(faces[0], om.MSpace.kObject)
+            normal_b = mesh_fn.getPolygonNormal(faces[1], om.MSpace.kObject)
+            if normal_a.angle(normal_b) <= tolerance_radians:
+                removable.append("{0}.e[{1}]".format(node_name, edge_iter.index()))
+        edge_iter.next()
+
+    return removable
+
+
+def _coplanar_triangle_pair_edges(node, angle_tolerance_degrees=0.1):
+    if om is None:
+        raise RuntimeError("maya.api.OpenMaya が使えないため平面エッジを解析できません。")
+
+    tolerance_radians = max(0.0, float(angle_tolerance_degrees)) * 3.141592653589793 / 180.0
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    edge_iter = om.MItMeshEdge(dag_path)
+    node_name = _long_name(node)
+    points = mesh_fn.getPoints(om.MSpace.kObject)
+    candidates = []
+
+    while not edge_iter.isDone():
+        faces = edge_iter.getConnectedFaces()
+        if len(faces) == 2:
+            face_a, face_b = int(faces[0]), int(faces[1])
+            vertices_a = mesh_fn.getPolygonVertices(face_a)
+            vertices_b = mesh_fn.getPolygonVertices(face_b)
+            if len(vertices_a) == 3 and len(vertices_b) == 3:
+                normal_a = mesh_fn.getPolygonNormal(face_a, om.MSpace.kObject)
+                normal_b = mesh_fn.getPolygonNormal(face_b, om.MSpace.kObject)
+                merged_vertices = set(vertices_a) | set(vertices_b)
+                if normal_a.angle(normal_b) <= tolerance_radians and len(merged_vertices) == 4:
+                    vertex_a = edge_iter.vertexId(0)
+                    vertex_b = edge_iter.vertexId(1)
+                    edge_length = (points[vertex_a] - points[vertex_b]).length()
+                    candidates.append((edge_length, edge_iter.index(), face_a, face_b))
+        edge_iter.next()
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    used_faces = set()
+    removable = []
+    for _, edge_id, face_a, face_b in candidates:
+        if face_a in used_faces or face_b in used_faces:
+            continue
+        used_faces.add(face_a)
+        used_faces.add(face_b)
+        removable.append("{0}.e[{1}]".format(node_name, edge_id))
+
+    return removable
+
+
+def _ngon_faces(node):
+    if om is None:
+        raise RuntimeError("maya.api.OpenMaya が使えないためフェース構成を解析できません。")
+
+    dag_path = _dag_path_for_mesh(node)
+    mesh_fn = om.MFnMesh(dag_path)
+    node_name = _long_name(node)
+    return [
+        "{0}.f[{1}]".format(node_name, face_id)
+        for face_id in range(mesh_fn.numPolygons)
+        if len(mesh_fn.getPolygonVertices(face_id)) > 4
+    ]
+
+
+def optimize_planar_topology(duplicate_before=True):
+    source = _selected_transform()
+
+    _open_operation_chunk("OptimizePlanar")
+    cmds.refresh(suspend=True)
+    try:
+        if duplicate_before:
+            base = source.split("|")[-1]
+            target = cmds.duplicate(source, name="{0}_OPTIMIZED".format(base))[0]
+            target = _long_name(target)
+            _strip_zdiv_attrs(target)
+        else:
+            target = source
+
+        changed = False
+        removable_edges = _coplanar_internal_edges(target)
+        if removable_edges:
+            cmds.polyDelEdge(
+                removable_edges,
+                cleanVertices=True,
+                constructionHistory=False,
+            )
+            changed = True
+
+        ngon_faces = _ngon_faces(target)
+        if ngon_faces:
+            cmds.polyTriangulate(ngon_faces, constructionHistory=False)
+            changed = True
+
+        quad_pair_edges = _coplanar_triangle_pair_edges(target)
+        if quad_pair_edges:
+            cmds.polyDelEdge(
+                quad_pair_edges,
+                cleanVertices=True,
+                constructionHistory=False,
+            )
+            changed = True
+
+        # Degenerate or non-planar n-gons are kept valid as triangles.
+        remaining_ngons = _ngon_faces(target)
+        if remaining_ngons:
+            cmds.polyTriangulate(remaining_ngons, constructionHistory=False)
+            changed = True
+
+        if not changed:
+            cmds.warning("削除可能な同一平面エッジやNゴンは見つかりませんでした。")
+
+        try:
+            cmds.delete(target, constructionHistory=True)
+        except Exception:
+            pass
+        cmds.select(target, replace=True)
+        _refresh_ui()
+        return target
+    finally:
+        cmds.refresh(suspend=False)
+        _close_operation_chunk()
 
 
 def lower_res():
@@ -717,6 +1428,8 @@ def commit_current_sdiv(keep_pre_divide=False):
     asset_id = state["asset_id"]
     active_level = state["active_level"]
     active_node = state["active_node"]
+    active_short_name = active_node.split("|")[-1]
+    base_name = active_short_name.rsplit("_SDiv", 1)[0]
     group = _group_for(active_node)
     group_parent = None
     if group:
@@ -735,7 +1448,7 @@ def commit_current_sdiv(keep_pre_divide=False):
         if node not in keep_nodes and cmds.objExists(node)
     ]
 
-    cmds.undoInfo(openChunk=True)
+    _open_operation_chunk("CommitSDiv")
     cmds.refresh(suspend=True)
     try:
         if to_delete:
@@ -743,6 +1456,7 @@ def commit_current_sdiv(keep_pre_divide=False):
         if pre_divide_node and cmds.objExists(pre_divide_node):
             _strip_zdiv_attrs(pre_divide_node)
             cmds.setAttr("{0}.visibility".format(pre_divide_node), False)
+            cmds.rename(pre_divide_node, "{0}_PreDivide".format(base_name))
 
         if group and cmds.objExists(group):
             remaining_children = cmds.listRelatives(
@@ -766,14 +1480,17 @@ def commit_current_sdiv(keep_pre_divide=False):
         if not active_matches:
             raise RuntimeError("確定後のSDivモデルが見つかりません。")
         active_node = active_matches[0]
+        _ensure_int_attr(active_node, ATTR_LEVEL, 1)
         _ensure_string_attr(active_node, ATTR_GROUP, "")
+        active_node = cmds.rename(active_node, "{0}_SDiv01".format(base_name))
+        active_node = _long_name(active_node)
         cmds.setAttr("{0}.visibility".format(active_node), True)
         cmds.select(active_node, replace=True)
         _refresh_ui()
         return active_node
     finally:
         cmds.refresh(suspend=False)
-        cmds.undoInfo(closeChunk=True)
+        _close_operation_chunk()
 
 
 def _ui_exists(name):
@@ -783,12 +1500,62 @@ def _ui_exists(name):
         return False
 
 
+def _refresh_divide_estimate(state=None):
+    if not _ui_exists("zdivDivideEstimateText"):
+        return
+    try:
+        node = state["active_node"] if state else _selected_transform()
+        current_faces = _face_count(node)
+        next_faces = _estimated_divide_face_count(node)
+        stored_levels = len(state["levels"]) if state else 0
+        cmds.text(
+            "zdivDivideEstimateText",
+            edit=True,
+            label="Current: {0:,}   Approx. Next: {1:,}   Stored: {2}".format(
+                current_faces,
+                next_faces,
+                stored_levels,
+            ),
+        )
+    except Exception:
+        cmds.text(
+            "zdivDivideEstimateText",
+            edit=True,
+            label="Current: -   Approx. Next: -   Stored: -",
+        )
+
+
+def _refresh_decimate_mode_ui(*_):
+    if not _ui_exists("zdivDecimateModeMenu"):
+        return
+    mode = cmds.optionMenu("zdivDecimateModeMenu", query=True, value=True)
+    controls = {
+        "zdivDecimatePercentSlider": mode == "Percentage",
+        "zdivTargetVerticesField": mode == "Target Vertices",
+        "zdivTargetTrianglesField": mode == "Target Triangles",
+    }
+    for control, enabled in controls.items():
+        if _ui_exists(control):
+            try:
+                cmds.control(control, edit=True, enable=enabled)
+            except Exception:
+                pass
+
+
 def _refresh_ui():
     if not cmds.window(WINDOW_NAME, exists=True):
         return
+    if _OPERATION_STARTED:
+        return
 
     try:
-        state = current_state()
+        state = current_state(initialize_if_missing=False)
+        if not state:
+            cmds.text("zdivStatusText", edit=True, label="Not Initialized")
+            cmds.intSliderGrp("zdivSlider", edit=True, enable=False, value=1)
+            _refresh_divide_estimate()
+            _refresh_smart_context_ui()
+            return
         label = "SDiv {0} / {1}".format(state["active_level"], state["max_level"])
         cmds.text("zdivStatusText", edit=True, label=label)
         cmds.intSliderGrp(
@@ -804,8 +1571,13 @@ def _refresh_ui():
         crease_level = _get_int_attr(state["active_node"], ATTR_CREASE_LEVEL) or 0
         if _ui_exists("zdivCreaseLevelSlider"):
             cmds.intSliderGrp("zdivCreaseLevelSlider", edit=True, value=crease_level)
+        _refresh_divide_estimate(state)
     except Exception as exc:
-        cmds.text("zdivStatusText", edit=True, label=str(exc))
+        cmds.text("zdivStatusText", edit=True, label="No mesh selected")
+        if _ui_exists("zdivSlider"):
+            cmds.intSliderGrp("zdivSlider", edit=True, enable=False, value=1)
+        _refresh_divide_estimate()
+    _refresh_smart_context_ui()
 
 
 def show():
@@ -831,6 +1603,10 @@ def show():
     )
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     cmds.text("zdivStatusText", label="メッシュを選択して Initialize")
+    cmds.text(
+        "zdivDivideEstimateText",
+        label="Current: -   Approx. Next: -   Stored: -",
+    )
     cmds.button(label="Initialize Selected as SDiv 1", command=lambda *_: _run(initialize_selected))
     cmds.checkBox("zdivSmoothCheck", label="Smt: Smooth Divide", value=True)
     cmds.checkBox("zdivKeepPreviousCheck", label="Keep Previous SDiv Levels", value=True)
@@ -939,7 +1715,11 @@ def show():
         marginHeight=8,
     )
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
-    cmds.optionMenu("zdivDecimateModeMenu", label="Mode")
+    cmds.optionMenu(
+        "zdivDecimateModeMenu",
+        label="Mode",
+        changeCommand=_refresh_decimate_mode_ui,
+    )
     cmds.menuItem(label="Percentage")
     cmds.menuItem(label="Target Vertices")
     cmds.menuItem(label="Target Triangles")
@@ -1015,10 +1795,69 @@ def show():
         marginHeight=8,
     )
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
-    cmds.optionMenu("zdivSmartTopologyMenu", label="Output")
+    cmds.optionMenu(
+        "zdivSmartTopologyMenu",
+        label="Output",
+        changeCommand=_smart_topology_changed,
+    )
     cmds.menuItem(label="Quads")
     cmds.menuItem(label="Triangles")
-    cmds.intFieldGrp("zdivSmartTargetFacesField", label="Target Polygons", value1=5000)
+    cmds.text("zdivSmartScopeText", label="Target: No mesh selected")
+    cmds.text(
+        "zdivSmartCountText",
+        label="Current: -   Target: 5,000   Result: -",
+    )
+    cmds.intFieldGrp(
+        "zdivSmartTargetFacesField",
+        label="Target Polygons",
+        value1=5000,
+        changeCommand=_smart_target_field_changed,
+    )
+    cmds.button(
+        label="Calculate From Selection",
+        annotation="Count polygons on the selected faces, or on the complete selected mesh.",
+        command=lambda *_: _run(
+            lambda: calculate_smart_target_polygons(
+                cmds.optionMenu("zdivSmartTopologyMenu", query=True, value=True)
+            )
+        ),
+    )
+    cmds.rowLayout(
+        numberOfColumns=3,
+        adjustableColumn=3,
+        columnWidth3=(132, 132, 132),
+    )
+    cmds.button(
+        label="-50%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(-50)),
+    )
+    cmds.button(
+        label="-30%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(-30)),
+    )
+    cmds.button(
+        label="-10%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(-10)),
+    )
+    cmds.setParent("..")
+    cmds.rowLayout(
+        numberOfColumns=3,
+        adjustableColumn=3,
+        columnWidth3=(132, 132, 132),
+    )
+    cmds.button(
+        label="+10%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(10)),
+    )
+    cmds.button(
+        label="+30%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(30)),
+    )
+    cmds.button(
+        label="+50%",
+        command=lambda *_: _run(lambda: adjust_smart_target_polygons(50)),
+    )
+    cmds.setParent("..")
     cmds.intSliderGrp(
         "zdivSmartToleranceSlider",
         label="Tolerance %",
@@ -1084,7 +1923,7 @@ def show():
         value=0.2929,
         precision=3,
     )
-    cmds.checkBox("zdivSmartDuplicateCheck", label="Duplicate Before Smart Remesh", value=True)
+    cmds.checkBox("zdivSmartDuplicateCheck", label="Duplicate Before Processing", value=True)
     cmds.checkBox("zdivSmartPreserveFeaturesCheck", label="Preserve Silhouette Features", value=True)
     cmds.button(
         label="Smart Remesh",
@@ -1104,22 +1943,56 @@ def show():
             )
         ),
     )
+    cmds.separator(height=6, style="in")
+    cmds.checkBox(
+        "zdivOptimizeDuplicateCheck",
+        label="Duplicate Before Optimize",
+        value=True,
+    )
+    cmds.button(
+        label="Optimize Planar Topology",
+        height=32,
+        annotation="Optimize coplanar regions, then remove resulting n-gons.",
+        command=lambda *_: _run(
+            lambda: optimize_planar_topology(
+                cmds.checkBox("zdivOptimizeDuplicateCheck", query=True, value=True)
+            )
+        ),
+    )
     cmds.setParent("..")
     cmds.setParent("..")
 
     cmds.showWindow(WINDOW_NAME)
+    cmds.scriptJob(
+        event=["SelectionChanged", _selection_changed],
+        parent=WINDOW_NAME,
+        protected=True,
+    )
+    _refresh_decimate_mode_ui()
     _refresh_ui()
 
 
 def _run(function):
+    global _OPERATION_STARTED
+    _OPERATION_STARTED = False
+    cmds.waitCursor(state=True)
     try:
         result = function()
+        _OPERATION_STARTED = False
         _refresh_ui()
         return result
     except Exception as exc:
-        cmds.warning(str(exc))
+        if _OPERATION_STARTED:
+            try:
+                cmds.undo()
+            except Exception:
+                pass
+        _OPERATION_STARTED = False
+        cmds.warning("ZBrush Divide Tool: {0}".format(_exception_text(exc)))
         _refresh_ui()
         return None
+    finally:
+        cmds.waitCursor(state=False)
 
 
 if __name__ == "__main__":
