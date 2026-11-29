@@ -1251,6 +1251,26 @@ global proc mtlRunSelectedCleanup(int $doCleanup)
     $code += "    for line in lines or []:\\n";
     $code += "        found += re.findall(pattern,line)\\n";
     $code += "    return found\\n";
+    $code += "def nearby_components():\\n";
+    $code += "    from math import floor\\n";
+    $code += "    threshold=cmds.floatSliderGrp('mtlCleanupThreshold',q=True,value=True)\\n";
+    $code += "    found=[]; count=0\\n";
+    $code += "    for target in targets():\\n";
+    $code += "        for shape in mesh_shapes(target):\\n";
+    $code += "            coords=cmds.xform(shape+'.vtx[*]',q=True,ws=True,t=True) or []\\n";
+    $code += "            points=[tuple(coords[i:i+3]) for i in range(0,len(coords),3)]\\n";
+    $code += "            cells={}; hits=set()\\n";
+    $code += "            for i,p in enumerate(points):\\n";
+    $code += "                key=tuple(int(floor(v/threshold)) for v in p) if threshold>0 else p\\n";
+    $code += "                neighbors=[(key[0]+x,key[1]+y,key[2]+z) for x in (-1,0,1) for y in (-1,0,1) for z in (-1,0,1)] if threshold>0 else [key]\\n";
+    $code += "                for cell in neighbors:\\n";
+    $code += "                    for j in cells.get(cell,[]):\\n";
+    $code += "                        if sum((p[k]-points[j][k])**2 for k in range(3))<=threshold*threshold:\\n";
+    $code += "                            hits.update((j,i))\\n";
+    $code += "                cells.setdefault(key,[]).append(i)\\n";
+    $code += "            found.extend(shape+'.vtx[%d]'%i for i in sorted(hits))\\n";
+    $code += "            count+=len(hits)\\n";
+    $code += "    return found,count\\n";
     $code += "def collect():\\n";
     $code += "    ngons=[]; lamina_all=[]; lamina_delete=[]; nonmanifold=[]; split_vertices=[]\\n";
     $code += "    for target in targets():\\n";
@@ -1286,11 +1306,13 @@ global proc mtlRunSelectedCleanup(int $doCleanup)
     $code += "        cmds.polySplitVertex(split_vertices,ch=False)\\n";
     $code += "    title='Cleanup Result'\\n";
     $code += "else:\\n";
-    $code += "    select_items=uniq(ngons+lamina_all+nonmanifold)\\n";
+    $code += "    nearby, near_count=nearby_components()\\n";
+    $code += "    select_items=uniq(ngons+lamina_all+nonmanifold+nearby)\\n";
     $code += "    if select_items:\\n";
     $code += "        cmds.select(select_items,r=True)\\n";
     $code += "    title='Cleanup Target Components'\\n";
     $code += "message='5+ sided faces: {0}\\\\nLamina faces: {1}\\\\nNon-manifold components: {2}'.format(len(ngons),len(lamina_all),len(nonmanifold))\\n";
+    $code += "if title=='Cleanup Target Components': message+='\\\\nNearby vertices: %d'%near_count\\n";
     $code += "cmds.confirmDialog(title=title,message=message,button=['OK'],defaultButton='OK')\\n";
     python("exec(\"" + $code + "\")");
 }
@@ -1305,6 +1327,1376 @@ global proc mtlSelectCleanupComponents()
     mtlRunSelectedCleanup 0;
 }
 
+global proc mtlOrientUVShellsWorld()
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "import math\\n";
+    $code += "def mtl_orient_world_uv():\\n";
+    $code += "    selected=cmds.ls(sl=True,l=True) or []\\n";
+    $code += "    shapes={}\\n";
+    $code += "    for item in selected:\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        candidates=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,s=True,ni=True,f=True,type='mesh') or [])\\n";
+    $code += "        for shape in candidates:\\n";
+    $code += "            if cmds.getAttr(shape+'.intermediateObject'): continue\\n";
+    $code += "            if '.' not in item:\\n";
+    $code += "                shapes[shape]=None\\n";
+    $code += "            elif shape not in shapes or shapes[shape] is not None:\\n";
+    $code += "                converted=cmds.polyListComponentConversion(item,toUV=True) or []\\n";
+    $code += "                ids=cmds.ls(converted,fl=True) or []\\n";
+    $code += "                shapes.setdefault(shape,set()).update(int(uv.rsplit('[',1)[1][:-1]) for uv in ids)\\n";
+    $code += "    if not shapes:\\n";
+    $code += "        cmds.warning('Select polygon meshes or UV components.')\\n";
+    $code += "        return\\n";
+    $code += "    done=0; skipped=0\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Orient UV Shells World')\\n";
+    $code += "    try:\\n";
+    $code += "        for shape,selected_ids in shapes.items():\\n";
+    $code += "            sel=om.MSelectionList(); sel.add(shape)\\n";
+    $code += "            mesh=om.MFnMesh(sel.getDagPath(0))\\n";
+    $code += "            uvset=mesh.currentUVSetName()\\n";
+    $code += "            us,vs=mesh.getUVs(uvset)\\n";
+    $code += "            if not len(us): continue\\n";
+    $code += "            shell_count,shell_ids=mesh.getUvShellsIds(uvset)\\n";
+    $code += "            wanted=set(shell_ids) if selected_ids is None else set(shell_ids[i] for i in selected_ids if i<len(shell_ids))\\n";
+    $code += "            points=mesh.getPoints(om.MSpace.kWorld)\\n";
+    $code += "            samples={}; polygons=om.MItMeshPolygon(sel.getDagPath(0))\\n";
+    $code += "            while not polygons.isDone():\\n";
+    $code += "                vertices=polygons.getVertices()\\n";
+    $code += "                for local,vertex in enumerate(vertices):\\n";
+    $code += "                    try: uv=polygons.getUVIndex(local,uvset)\\n";
+    $code += "                    except RuntimeError: continue\\n";
+    $code += "                    samples[uv]=points[vertex]\\n";
+    $code += "                polygons.next()\\n";
+    $code += "            for shell in wanted:\\n";
+    $code += "                ids=[i for i,s in enumerate(shell_ids) if s==shell]\\n";
+    $code += "                valid=[i for i in ids if i in samples]\\n";
+    $code += "                if len(valid)<3: skipped+=1; continue\\n";
+    $code += "                n=float(len(valid))\\n";
+    $code += "                cu=sum(us[i] for i in valid)/n; cv=sum(vs[i] for i in valid)/n\\n";
+    $code += "                center=[sum(samples[i][k] for i in valid)/n for k in range(3)]\\n";
+    $code += "                aa=bb=ab=0.0; up=[0.0]*3; vp=[0.0]*3\\n";
+    $code += "                for i in valid:\\n";
+    $code += "                    u=us[i]-cu; v=vs[i]-cv\\n";
+    $code += "                    aa+=u*u; bb+=v*v; ab+=u*v\\n";
+    $code += "                    for k in range(3):\\n";
+    $code += "                        p=samples[i][k]-center[k]\\n";
+    $code += "                        up[k]+=u*p; vp[k]+=v*p\\n";
+    $code += "                det=aa*bb-ab*ab\\n";
+    $code += "                if det<=1e-12*max(aa*bb,1e-30): skipped+=1; continue\\n";
+    $code += "                tangent_u=om.MVector(*[(bb*up[k]-ab*vp[k])/det for k in range(3)])\\n";
+    $code += "                tangent_v=om.MVector(*[(aa*vp[k]-ab*up[k])/det for k in range(3)])\\n";
+    $code += "                normal=tangent_u^tangent_v\\n";
+    $code += "                if normal.length()<1e-12: skipped+=1; continue\\n";
+    $code += "                normal.normalize()\\n";
+    $code += "                reference=om.MVector(0,1,0)\\n";
+    $code += "                if abs(normal*reference)>0.999: reference=om.MVector(0,0,1)\\n";
+    $code += "                # Direction of increasing world height in UV space.\\n";
+    $code += "                du=tangent_u*reference; dv=tangent_v*reference\\n";
+    $code += "                if math.hypot(du,dv)<1e-12: skipped+=1; continue\\n";
+    $code += "                angle=math.degrees(math.atan2(du,dv))\\n";
+    $code += "                pu=(min(us[i] for i in ids)+max(us[i] for i in ids))*0.5\\n";
+    $code += "                pv=(min(vs[i] for i in ids)+max(vs[i] for i in ids))*0.5\\n";
+    $code += "                cmds.polyEditUV([shape+'.map[%d]'%i for i in ids],uvSetName=uvset,relative=True,rotation=True,angle=angle,pivotU=pu,pivotV=pv)\\n";
+    $code += "                done+=1\\n";
+    $code += "    finally:\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    print('World UV orientation: %d shells, %d skipped.'%(done,skipped))\\n";
+    $code += "mtl_orient_world_uv()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlUpdateUVPaddingMode()
+{
+    int $pixel = `checkBox -query -value mtlUVPixelPadding`;
+    floatFieldGrp -edit -enable (!$pixel) mtlUVPaddingValue;
+    intFieldGrp -edit -enable $pixel mtlUVTextureSize;
+    floatFieldGrp -edit -enable $pixel mtlUVPaddingPixels;
+}
+
+global proc mtlDistributeUVShells(string $direction)
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "def mtl_distribute_uv(direction):\\n";
+    $code += "    if not cmds.selectPref(q=True,trackSelectionOrder=True):\\n";
+    $code += "        cmds.warning('Enable selection order tracking and select shells again.')\\n";
+    $code += "        return\\n";
+    $code += "    ordered=cmds.ls(orderedSelection=True,flatten=True,long=True) or []\\n";
+    $code += "    cache={}; shells=[]; seen=set()\\n";
+    $code += "    for item in ordered:\\n";
+    $code += "        if '.' not in item: continue\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        shapes=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,shapes=True,noIntermediate=True,fullPath=True,type='mesh') or [])\\n";
+    $code += "        if len(shapes)!=1: continue\\n";
+    $code += "        shape=shapes[0]\\n";
+    $code += "        if shape not in cache:\\n";
+    $code += "            sel=om.MSelectionList(); sel.add(shape)\\n";
+    $code += "            mesh=om.MFnMesh(sel.getDagPath(0))\\n";
+    $code += "            uvset=mesh.currentUVSetName()\\n";
+    $code += "            count,ids=mesh.getUvShellsIds(uvset)\\n";
+    $code += "            us,vs=mesh.getUVs(uvset)\\n";
+    $code += "            groups={}\\n";
+    $code += "            for i,shell in enumerate(ids): groups.setdefault(shell,[]).append(i)\\n";
+    $code += "            cache[shape]=(uvset,ids,us,vs,groups)\\n";
+    $code += "        uvset,ids,us,vs,groups=cache[shape]\\n";
+    $code += "        converted=cmds.polyListComponentConversion(item,toUV=True) or []\\n";
+    $code += "        for uv in cmds.ls(converted,flatten=True) or []:\\n";
+    $code += "            i=int(uv.rsplit('[',1)[1][:-1])\\n";
+    $code += "            if i>=len(ids): continue\\n";
+    $code += "            key=(shape,ids[i])\\n";
+    $code += "            if key in seen: continue\\n";
+    $code += "            seen.add(key)\\n";
+    $code += "            members=groups[ids[i]]\\n";
+    $code += "            bounds=[min(us[j] for j in members),max(us[j] for j in members),min(vs[j] for j in members),max(vs[j] for j in members)]\\n";
+    $code += "            shells.append((shape,uvset,members,bounds))\\n";
+    $code += "    if len(shells)<2:\\n";
+    $code += "        cmds.warning('Select at least two UV shells, one at a time, in the desired order.')\\n";
+    $code += "        return\\n";
+    $code += "    axis=0 if direction in ('Left','Right') else 1\\n";
+    $code += "    positive=direction in ('Right','Up')\\n";
+    $code += "    if cmds.checkBox('mtlUVPixelPadding',q=True,value=True):\\n";
+    $code += "        pixels=cmds.floatFieldGrp('mtlUVPaddingPixels',q=True,value1=True)\\n";
+    $code += "        resolution=cmds.intFieldGrp('mtlUVTextureSize',q=True,value1=True)\\n";
+    $code += "        if resolution<=0 or pixels<0:\\n";
+    $code += "            cmds.warning('Texture dimensions must be positive; padding must be non-negative.')\\n";
+    $code += "            return\\n";
+    $code += "        gap=pixels/float(resolution)\\n";
+    $code += "    else:\\n";
+    $code += "        gap=cmds.floatFieldGrp('mtlUVPaddingValue',q=True,value1=True)\\n";
+    $code += "    if gap<0:\\n";
+    $code += "        cmds.warning('Padding must be non-negative.')\\n";
+    $code += "        return\\n";
+    $code += "    lo=axis*2; hi=lo+1\\n";
+    $code += "    previous=shells[0][3][hi if positive else lo]\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Distribute UV Shells In Order')\\n";
+    $code += "    try:\\n";
+    $code += "        first=shells[0][3]\\n";
+    $code += "        center_u=(first[0]+first[1])*0.5\\n";
+    $code += "        center_v=(first[2]+first[3])*0.5\\n";
+    $code += "        for shape,uvset,members,bounds in shells[1:]:\\n";
+    $code += "            du=center_u-(bounds[0]+bounds[1])*0.5\\n";
+    $code += "            dv=center_v-(bounds[2]+bounds[3])*0.5\\n";
+    $code += "            cmds.polyEditUV([shape+'.map[%d]'%j for j in members],uvSetName=uvset,relative=True,uValue=du,vValue=dv)\\n";
+    $code += "            bounds[:]=[bounds[0]+du,bounds[1]+du,bounds[2]+dv,bounds[3]+dv]\\n";
+    $code += "        for shape,uvset,members,bounds in shells[1:]:\\n";
+    $code += "            offset=previous+gap-bounds[lo] if positive else previous-gap-bounds[hi]\\n";
+    $code += "            cmds.polyEditUV([shape+'.map[%d]'%j for j in members],uvSetName=uvset,relative=True,uValue=offset if axis==0 else 0,vValue=offset if axis==1 else 0)\\n";
+    $code += "            previous=bounds[hi if positive else lo]+offset\\n";
+    $code += "    finally:\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    print('Distributed %d UV shells %s; UV gap: %.6f'%(len(shells),direction,gap))\\n";
+    $code += ("mtl_distribute_uv('" + $direction + "')\\n");
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlStackMirroredUVShells()
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "from collections import Counter\\n";
+    $code += "def mtl_stack_mirrored():\\n";
+    $code += "    if not cmds.selectPref(q=True,trackSelectionOrder=True):\\n";
+    $code += "        cmds.warning('Select shells again after enabling selection order tracking.')\\n";
+    $code += "        return\\n";
+    $code += "    axis=cmds.radioButtonGrp('mtlMirrorAxis',q=True,select=True)-1\\n";
+    $code += "    tolerance=cmds.floatFieldGrp('mtlMirrorTolerance',q=True,value1=True)\\n";
+    $code += "    if tolerance<=0:\\n";
+    $code += "        cmds.warning('Mirror tolerance must be positive.')\\n";
+    $code += "        return\\n";
+    $code += "    cache={}; chosen=[]; seen=set()\\n";
+    $code += "    for item in cmds.ls(orderedSelection=True,flatten=True,long=True) or []:\\n";
+    $code += "        if '.' not in item: continue\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        shapes=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,s=True,ni=True,f=True,type='mesh') or [])\\n";
+    $code += "        if len(shapes)!=1: continue\\n";
+    $code += "        shape=shapes[0]\\n";
+    $code += "        if shape not in cache:\\n";
+    $code += "            sel=om.MSelectionList(); sel.add(shape)\\n";
+    $code += "            mesh=om.MFnMesh(sel.getDagPath(0))\\n";
+    $code += "            uvset=mesh.currentUVSetName()\\n";
+    $code += "            count,ids=mesh.getUvShellsIds(uvset)\\n";
+    $code += "            us,vs=mesh.getUVs(uvset)\\n";
+    $code += "            groups={}\\n";
+    $code += "            for i,shell in enumerate(ids): groups.setdefault(shell,{'uvs':[], 'points':{}, 'faces':[], 'valid':True})['uvs'].append(i)\\n";
+    $code += "            points=mesh.getPoints(om.MSpace.kObject)\\n";
+    $code += "            polygons=om.MItMeshPolygon(sel.getDagPath(0))\\n";
+    $code += "            while not polygons.isDone():\\n";
+    $code += "                face=[]; verts=polygons.getVertices()\\n";
+    $code += "                for local,vertex in enumerate(verts):\\n";
+    $code += "                    try: uv=polygons.getUVIndex(local,uvset)\\n";
+    $code += "                    except RuntimeError: face=[]; break\\n";
+    $code += "                    face.append(uv)\\n";
+    $code += "                    groups[ids[uv]]['points'][uv]=tuple(points[vertex][k] for k in range(3))\\n";
+    $code += "                if face:\\n";
+    $code += "                    shells=set(ids[i] for i in face)\\n";
+    $code += "                    if len(shells)==1: groups[ids[face[0]]]['faces'].append(face)\\n";
+    $code += "                    else:\\n";
+    $code += "                        for shell in shells: groups[shell]['valid']=False\\n";
+    $code += "                polygons.next()\\n";
+    $code += "            cache[shape]=(uvset,ids,us,vs,groups)\\n";
+    $code += "        uvset,ids,us,vs,groups=cache[shape]\\n";
+    $code += "        converted=cmds.polyListComponentConversion(item,toUV=True) or []\\n";
+    $code += "        for uv in cmds.ls(converted,flatten=True) or []:\\n";
+    $code += "            i=int(uv.rsplit('[',1)[1][:-1])\\n";
+    $code += "            if i>=len(ids): continue\\n";
+    $code += "            key=(shape,ids[i])\\n";
+    $code += "            if key in seen: continue\\n";
+    $code += "            seen.add(key); chosen.append((shape,uvset,us,vs,groups[ids[i]]))\\n";
+    $code += "    if len(chosen)<2:\\n";
+    $code += "        cmds.warning('Select a reference UV shell, then target shells, one at a time.')\\n";
+    $code += "        return\\n";
+    $code += "    source_shape,source_set,su,sv,source=chosen[0]\\n";
+    $code += "    if not source['valid'] or len(source['points'])!=len(source['uvs']):\\n";
+    $code += "        cmds.warning('Reference shell has unsupported UV assignments.')\\n";
+    $code += "        return\\n";
+    $code += "    source_faces=Counter(tuple(sorted(face)) for face in source['faces'])\\n";
+    $code += "    jobs=[]; skipped=0\\n";
+    $code += "    for shape,uvset,us,vs,target in chosen[1:]:\\n";
+    $code += "        mapping={}; used=set()\\n";
+    $code += "        if not target['valid'] or len(target['uvs'])!=len(source['uvs']) or len(target['points'])!=len(target['uvs']):\\n";
+    $code += "            skipped+=1; continue\\n";
+    $code += "        for uv in target['uvs']:\\n";
+    $code += "            p=list(target['points'][uv]); p[axis]=-p[axis]\\n";
+    $code += "            candidates=[j for j,q in source['points'].items() if sum((p[k]-q[k])**2 for k in range(3))<=tolerance*tolerance]\\n";
+    $code += "            # Ambiguous matches must not silently choose the wrong UV.\\n";
+    $code += "            if len(candidates)!=1 or candidates[0] in used: break\\n";
+    $code += "            mapping[uv]=candidates[0]; used.add(candidates[0])\\n";
+    $code += "        if len(mapping)!=len(target['uvs']):\\n";
+    $code += "            skipped+=1; continue\\n";
+    $code += "        mapped_faces=Counter(tuple(sorted(mapping[i] for i in face)) for face in target['faces'])\\n";
+    $code += "        if mapped_faces!=source_faces:\\n";
+    $code += "            skipped+=1; continue\\n";
+    $code += "        jobs.append((shape,uvset,mapping))\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Stack Mirrored UV Shells')\\n";
+    $code += "    try:\\n";
+    $code += "        for shape,uvset,mapping in jobs:\\n";
+    $code += "            for uv,reference in mapping.items():\\n";
+    $code += "                cmds.polyEditUV(shape+'.map[%d]'%uv,uvSetName=uvset,relative=False,uValue=su[reference],vValue=sv[reference])\\n";
+    $code += "    finally:\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    cmds.confirmDialog(title='Mirror Stack',message='Stacked shells: %d | Skipped: %d'%(len(jobs),skipped),button=['OK'])\\n";
+    $code += "mtl_stack_mirrored()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlUpdateUVCheckPaddingMode()
+{
+    int $pixel = `checkBox -query -value mtlUVCheckPixelPadding`;
+    floatFieldGrp -edit -enable (!$pixel) mtlUVCheckPaddingValue;
+    intFieldGrp -edit -enable $pixel mtlUVCheckTextureSize;
+    floatFieldGrp -edit -enable $pixel mtlUVCheckPaddingPixels;
+}
+
+global proc mtlCheckUVs()
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "import math\\n";
+    $code += "def mtl_uv_cross(a,b,c):\\n";
+    $code += "    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])\\n";
+    $code += "def mtl_uv_area(poly):\\n";
+    $code += "    return abs(sum(poly[i][0]*poly[(i+1)%len(poly)][1]-poly[(i+1)%len(poly)][0]*poly[i][1] for i in range(len(poly))))*0.5 if len(poly)>2 else 0.0\\n";
+    $code += "def mtl_uv_overlap(a,b):\\n";
+    $code += "    poly=list(a)\\n";
+    $code += "    sign=1 if mtl_uv_cross(b[0],b[1],b[2])>=0 else -1\\n";
+    $code += "    for i in range(3):\\n";
+    $code += "        if not poly: return False\\n";
+    $code += "        c=b[i]; d=b[(i+1)%3]; out=[]\\n";
+    $code += "        for j,p in enumerate(poly):\\n";
+    $code += "            q=poly[(j+1)%len(poly)]\\n";
+    $code += "            dp=sign*mtl_uv_cross(c,d,p); dq=sign*mtl_uv_cross(c,d,q)\\n";
+    $code += "            if dp>=0: out.append(p)\\n";
+    $code += "            if (dp>=0)!=(dq>=0):\\n";
+    $code += "                t=dp/(dp-dq)\\n";
+    $code += "                out.append((p[0]+t*(q[0]-p[0]),p[1]+t*(q[1]-p[1])))\\n";
+    $code += "        poly=out\\n";
+    $code += "    return mtl_uv_area(poly)>1e-14\\n";
+    $code += "def mtl_uv_point_distance(p,a,b):\\n";
+    $code += "    x=b[0]-a[0]; y=b[1]-a[1]; length=x*x+y*y\\n";
+    $code += "    t=max(0,min(1,((p[0]-a[0])*x+(p[1]-a[1])*y)/length)) if length else 0\\n";
+    $code += "    return math.hypot(p[0]-a[0]-t*x,p[1]-a[1]-t*y)\\n";
+    $code += "def mtl_uv_segment_distance(a,b,c,d):\\n";
+    $code += "    ac=mtl_uv_cross(a,b,c); ad=mtl_uv_cross(a,b,d)\\n";
+    $code += "    ca=mtl_uv_cross(c,d,a); cb=mtl_uv_cross(c,d,b)\\n";
+    $code += "    if ac*ad<0 and ca*cb<0: return 0.0\\n";
+    $code += "    return min(mtl_uv_point_distance(a,c,d),mtl_uv_point_distance(b,c,d),mtl_uv_point_distance(c,a,b),mtl_uv_point_distance(d,a,b))\\n";
+    $code += "def mtl_check_uv():\\n";
+    $code += "    checks=[cmds.checkBox(name,q=True,value=True) for name in ('mtlUVCheckTile','mtlUVCheckCollapsed','mtlUVCheckPadding')]\\n";
+    $code += "    if not any(checks):\\n";
+    $code += "        cmds.warning('Enable at least one UV check.')\\n";
+    $code += "        return\\n";
+    $code += "    gap=0.0\\n";
+    $code += "    if checks[2]:\\n";
+    $code += "        if cmds.checkBox('mtlUVCheckPixelPadding',q=True,value=True):\\n";
+    $code += "            size=cmds.intFieldGrp('mtlUVCheckTextureSize',q=True,value1=True)\\n";
+    $code += "            pixels=cmds.floatFieldGrp('mtlUVCheckPaddingPixels',q=True,value1=True)\\n";
+    $code += "            if size<=0 or pixels<0:\\n";
+    $code += "                cmds.warning('Invalid texture size or padding.')\\n";
+    $code += "                return\\n";
+    $code += "            gap=pixels/float(size)\\n";
+    $code += "        else: gap=cmds.floatFieldGrp('mtlUVCheckPaddingValue',q=True,value1=True)\\n";
+    $code += "        if gap<0:\\n";
+    $code += "            cmds.warning('Padding must be non-negative.')\\n";
+    $code += "            return\\n";
+    $code += "    shapes=[]\\n";
+    $code += "    for item in cmds.ls(sl=True,l=True) or []:\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        candidates=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,s=True,ni=True,f=True,type='mesh') or [])\\n";
+    $code += "        for shape in candidates:\\n";
+    $code += "            if shape not in shapes and not cmds.getAttr(shape+'.intermediateObject'): shapes.append(shape)\\n";
+    $code += "    if not shapes:\\n";
+    $code += "        cmds.warning('Select polygon models or their components.')\\n";
+    $code += "        return\\n";
+    $code += "    outside=set(); collapsed=set(); padding=set(); shells=[]; missing=0\\n";
+    $code += "    for shape in shapes:\\n";
+    $code += "        sel=om.MSelectionList(); sel.add(shape)\\n";
+    $code += "        path=sel.getDagPath(0); mesh=om.MFnMesh(path); uvset=mesh.currentUVSetName()\\n";
+    $code += "        us,vs=mesh.getUVs(uvset)\\n";
+    $code += "        if not len(us):\\n";
+    $code += "            missing+=1\\n";
+    $code += "            continue\\n";
+    $code += "        count,ids=mesh.getUvShellsIds(uvset)\\n";
+    $code += "        groups={}\\n";
+    $code += "        for i,shell in enumerate(ids):\\n";
+    $code += "            groups.setdefault(shell,{'members':[], 'edges':{}, 'triangles':[], 'shape':shape})['members'].append(i)\\n";
+    $code += "            if checks[0] and not (0<=us[i]<=1 and 0<=vs[i]<=1): outside.add(shape+'.map[%d]'%i)\\n";
+    $code += "        polygon=om.MItMeshPolygon(path)\\n";
+    $code += "        while not polygon.isDone():\\n";
+    $code += "            vertices=polygon.getVertices()\\n";
+    $code += "            try: face_uv=[polygon.getUVIndex(i,uvset) for i in range(len(vertices))]\\n";
+    $code += "            except RuntimeError:\\n";
+    $code += "                missing+=1; polygon.next(); continue\\n";
+    $code += "            group=groups[ids[face_uv[0]]]\\n";
+    $code += "            mapping=dict(zip(vertices,face_uv))\\n";
+    $code += "            xyz,tri_vertices=polygon.getTriangles(om.MSpace.kObject)\\n";
+    $code += "            face_triangles=[]\\n";
+    $code += "            for i in range(0,len(tri_vertices),3):\\n";
+    $code += "                uv=[mapping[tri_vertices[i+k]] for k in range(3)]\\n";
+    $code += "                face_triangles.append([(us[j],vs[j]) for j in uv])\\n";
+    $code += "            group['triangles'].extend(face_triangles)\\n";
+    $code += "            for i,a in enumerate(face_uv):\\n";
+    $code += "                b=face_uv[(i+1)%len(face_uv)]; edge=tuple(sorted((a,b)))\\n";
+    $code += "                group['edges'][edge]=group['edges'].get(edge,0)+1\\n";
+    $code += "            span=max(max(us[j] for j in face_uv)-min(us[j] for j in face_uv),max(vs[j] for j in face_uv)-min(vs[j] for j in face_uv))\\n";
+    $code += "            area=sum(mtl_uv_area(t) for t in face_triangles)\\n";
+    $code += "            if checks[1] and (span<=1e-12 or area<=span*span*1e-8):\\n";
+    $code += "                collapsed.update(shape+'.map[%d]'%j for j in face_uv)\\n";
+    $code += "            polygon.next()\\n";
+    $code += "        for group in groups.values():\\n";
+    $code += "            group['components']=[shape+'.map[%d]'%i for i in group['members']]\\n";
+    $code += "            group['boundary']=[((us[a],vs[a]),(us[b],vs[b])) for (a,b),n in group['edges'].items() if n==1]\\n";
+    $code += "            group['box']=(min(us[i] for i in group['members']),max(us[i] for i in group['members']),min(vs[i] for i in group['members']),max(vs[i] for i in group['members']))\\n";
+    $code += "            shells.append(group)\\n";
+    $code += "    pairs=0\\n";
+    $code += "    if checks[2] and gap>0:\\n";
+    $code += "        for index,a in enumerate(shells):\\n";
+    $code += "            for b in shells[index+1:]:\\n";
+    $code += "                x=a['box']; y=b['box']\\n";
+    $code += "                if x[0]-y[1]>=gap or y[0]-x[1]>=gap or x[2]-y[3]>=gap or y[2]-x[3]>=gap: continue\\n";
+    $code += "                if any(mtl_uv_overlap(t,u) for t in a['triangles'] for u in b['triangles']): continue\\n";
+    $code += "                close=any(mtl_uv_segment_distance(p,q,r,s)<gap for p,q in a['boundary'] for r,s in b['boundary'])\\n";
+    $code += "                if close:\\n";
+    $code += "                    padding.update(a['components']); padding.update(b['components']); pairs+=1\\n";
+    $code += "    errors=sorted(outside|collapsed|padding)\\n";
+    $code += "    if errors:\\n";
+    $code += "        cmds.selectMode(component=True)\\n";
+    $code += "        cmds.selectType(polymeshUV=True)\\n";
+    $code += "        cmds.hilite(shapes,replace=True)\\n";
+    $code += "        cmds.select(errors,replace=True)\\n";
+    $code += "    else: cmds.select(clear=True)\\n";
+    $code += "    message='Outside 0-1 UVs: %d | Collapsed UVs: %d | Padding pairs: %d | Selected UVs: %d'%(len(outside),len(collapsed),pairs,len(errors))\\n";
+    $code += "    if missing: message+=' | Missing UV data: %d'%missing\\n";
+    $code += "    cmds.confirmDialog(title='UV Check',message=message,button=['OK'])\\n";
+    $code += "mtl_check_uv()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlSetJointLocalAxes(int $visible)
+{
+    string $selection[] = `ls -selection -objectsOnly -long`;
+    string $joints[];
+    int $i;
+
+    if (size($selection) == 0) {
+        $joints = `ls -type "joint" -long`;
+    } else {
+        for ($i = 0; $i < size($selection); $i++) {
+            string $node = $selection[$i];
+            if (`nodeType $node` == "joint") {
+                if (!`mtlArrayHasItem $joints $node`) {
+                    $joints[size($joints)] = $node;
+                }
+            }
+            if (`objectType -isAType "transform" $node`) {
+                string $children[] = `listRelatives -allDescendents -type "joint" -fullPath $node`;
+                int $j;
+                for ($j = 0; $j < size($children); $j++) {
+                    if (!`mtlArrayHasItem $joints $children[$j]`) {
+                        $joints[size($joints)] = $children[$j];
+                    }
+                }
+            }
+        }
+    }
+
+    if (size($joints) == 0) {
+        warning("No joints found in the selected hierarchy or scene.");
+        return;
+    }
+
+    int $changed = 0;
+    undoInfo -openChunk;
+    for ($i = 0; $i < size($joints); $i++) {
+        string $attr = ($joints[$i] + ".displayLocalAxis");
+        if (`mtlCanSetAttr $attr`) {
+            if (!catchQuiet(`setAttr $attr $visible`)) {
+                $changed++;
+            } else {
+                warning("Could not change joint local axes: " + $joints[$i]);
+            }
+        }
+    }
+    undoInfo -closeChunk;
+    print("Updated local axes on " + $changed + " joint(s).\\n");
+}
+
+global proc mtlInitSkinWeightCheck()
+{
+    string $code = "";
+    $code += "import math\\n";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.mel as mel\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "import maya.api.OpenMayaAnim as oma\\n";
+    $code += "_mtl_skin_state={'rows':[], 'meshes':[]}\\n";
+    $code += "def mtl_skin_deviation(current, neighbors):\\n";
+    $code += "    if not neighbors: return (0.0,0)\\n";
+    $code += "    average=[sum(row[k] for row in neighbors)/float(len(neighbors)) for k in range(len(current))]\\n";
+    $code += "    differences=[abs(a-b) for a,b in zip(current,average)]\\n";
+    $code += "    return (min(1.0,sum(differences)*0.5),max(range(len(current)),key=lambda k:differences[k]))\\n";
+    $code += "def mtl_skin_shapes(selection):\\n";
+    $code += "    shapes=[]\\n";
+    $code += "    for item in selection:\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        if not cmds.objExists(node): continue\\n";
+    $code += "        candidates=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,shapes=True,noIntermediate=True,fullPath=True,type='mesh') or [])\\n";
+    $code += "        for shape in candidates:\\n";
+    $code += "            if shape not in shapes and not cmds.getAttr(shape+'.intermediateObject'): shapes.append(shape)\\n";
+    $code += "    return shapes\\n";
+    $code += "def mtl_skin_identity(shape):\\n";
+    $code += "    selected=om.MSelectionList(); selected.add(shape)\\n";
+    $code += "    path=selected.getDagPath(0); mesh=om.MFnMesh(path)\\n";
+    $code += "    counts,vertices=mesh.getVertices()\\n";
+    $code += "    return (path,mesh,(tuple(counts),tuple(vertices)))\\n";
+    $code += "def mtl_skin_resolve(row,cache=None):\\n";
+    $code += "    if cache is not None and row['uuid'] in cache:\\n";
+    $code += "        cached=cache[row['uuid']]\\n";
+    $code += "        return cached+'.vtx[%d]'%row['index'] if cached else None\\n";
+    $code += "    if cache is not None: cache[row['uuid']]=None\\n";
+    $code += "    paths=cmds.ls(row['uuid'],long=True) or []\\n";
+    $code += "    if len(paths)!=1: return None\\n";
+    $code += "    shape=paths[0]\\n";
+    $code += "    try:\\n";
+    $code += "        path,mesh,topology=mtl_skin_identity(shape)\\n";
+    $code += "        clusters=cmds.ls(cmds.listHistory(shape) or [],type='skinCluster') or []\\n";
+    $code += "        if mesh.numVertices!=row['count'] or topology!=row['topology']: return None\\n";
+    $code += "        if len(clusters)!=1 or (cmds.ls(clusters[0],uuid=True) or [None])[0]!=row['skin_uuid']: return None\\n";
+    $code += "        if cache is not None: cache[row['uuid']]=shape\\n";
+    $code += "        return shape+'.vtx[%d]'%row['index']\\n";
+    $code += "    except RuntimeError:\\n";
+    $code += "        return None\\n";
+    $code += "def mtl_skin_highlight(all_rows=False):\\n";
+    $code += "    indices=list(range(1,len(_mtl_skin_state['rows'])+1)) if all_rows else (cmds.textScrollList('mtlSkinWeightResults',q=True,selectIndexedItem=True) or [])\\n";
+    $code += "    components=[]; stale=0; cache={}\\n";
+    $code += "    for index in indices:\\n";
+    $code += "        row=_mtl_skin_state['rows'][index-1]\\n";
+    $code += "        component=mtl_skin_resolve(row,cache)\\n";
+    $code += "        if component: components.append(component)\\n";
+    $code += "        else: stale+=1\\n";
+    $code += "    if stale:\\n";
+    $code += "        cmds.warning('Some results are stale. Scan again before using them.')\\n";
+    $code += "    if components:\\n";
+    $code += "        shapes=list(dict.fromkeys(item.split('.')[0] for item in components))\\n";
+    $code += "        cmds.selectMode(component=True); cmds.selectType(polymeshVertex=True)\\n";
+    $code += "        cmds.hilite(shapes,replace=True); cmds.select(components,replace=True)\\n";
+    $code += "    else:\\n";
+    $code += "        cmds.select(clear=True)\\n";
+    $code += "    return components\\n";
+    $code += "def mtl_skin_scan(shapes=None):\\n";
+    $code += "    mtl_skin_result_mode('smooth')\\n";
+    $code += "    if shapes is None: shapes=mtl_skin_shapes(cmds.ls(sl=True,long=True) or [])\\n";
+    $code += "    if not shapes:\\n";
+    $code += "        cmds.warning('Select a bound polygon model or its vertices.')\\n";
+    $code += "        return\\n";
+    $code += "    threshold=cmds.floatSliderGrp('mtlSkinWeightThreshold',q=True,value=True)\\n";
+    $code += "    rows=[]; meshes=[]; skipped=[]; scanned=0\\n";
+    $code += "    cmds.textScrollList('mtlSkinWeightResults',e=True,removeAll=True)\\n";
+    $code += "    _mtl_skin_state['rows']=[]; _mtl_skin_state['meshes']=[]\\n";
+    $code += "    for shape in shapes:\\n";
+    $code += "        try:\\n";
+    $code += "            clusters=list(dict.fromkeys(cmds.ls(cmds.listHistory(shape) or [],type='skinCluster') or []))\\n";
+    $code += "            if len(clusters)!=1:\\n";
+    $code += "                skipped.append(shape+' (requires one skinCluster)')\\n";
+    $code += "                continue\\n";
+    $code += "            path,mesh,topology=mtl_skin_identity(shape)\\n";
+    $code += "            cluster_sel=om.MSelectionList(); cluster_sel.add(clusters[0])\\n";
+    $code += "            skin=oma.MFnSkinCluster(cluster_sel.getDependNode(0))\\n";
+    $code += "            comp_fn=om.MFnSingleIndexedComponent()\\n";
+    $code += "            component=comp_fn.create(om.MFn.kMeshVertComponent)\\n";
+    $code += "            comp_fn.addElements(list(range(mesh.numVertices)))\\n";
+    $code += "            weights,influence_count=skin.getWeights(path,component)\\n";
+    $code += "            if not influence_count: continue\\n";
+    $code += "            influence_names=[p.partialPathName() for p in skin.influenceObjects()]\\n";
+    $code += "            locked=set() if cmds.checkBox('mtlSkinIgnoreLocks',q=True,value=True) else set(mtl_skin_lock_indices(skin,clusters[0]))\\n";
+    $code += "            free=[k for k in range(influence_count) if k not in locked]\\n";
+    $code += "            if len(free)<2:\\n";
+    $code += "                meshes.append(cmds.ls(shape,uuid=True)[0]); scanned+=1\\n";
+    $code += "                continue\\n";
+    $code += "            normalized=[]; invalid=set()\\n";
+    $code += "            for i in range(mesh.numVertices):\\n";
+    $code += "                values=[weights[i*influence_count+k] for k in free]\\n";
+    $code += "                total=sum(values)\\n";
+    $code += "                if not all(math.isfinite(v) and v>=0 for v in values) or total<=1e-12:\\n";
+    $code += "                    invalid.add(i); normalized.append([0.0]*len(free))\\n";
+    $code += "                else: normalized.append([v/total for v in values])\\n";
+    $code += "            uuid=cmds.ls(shape,uuid=True)[0]; skin_uuid=cmds.ls(clusters[0],uuid=True)[0]\\n";
+    $code += "            iterator=om.MItMeshVertex(path)\\n";
+    $code += "            while not iterator.isDone():\\n";
+    $code += "                i=iterator.index()\\n";
+    $code += "                if i not in invalid:\\n";
+    $code += "                    neighbors=[normalized[j] for j in iterator.getConnectedVertices() if j not in invalid]\\n";
+    $code += "                    score,influence=mtl_skin_deviation(normalized[i],neighbors)\\n";
+    $code += "                    if neighbors and score>1e-8 and score>=threshold:\\n";
+    $code += "                        rows.append({'uuid':uuid,'skin_uuid':skin_uuid,'count':mesh.numVertices,'topology':topology,'index':i,'score':score,'influence':influence_names[free[influence]],'shape':shape})\\n";
+    $code += "                iterator.next()\\n";
+    $code += "            meshes.append(uuid); scanned+=1\\n";
+    $code += "            if invalid: skipped.append(shape+' (%d invalid or zero weight vertices omitted)'%len(invalid))\\n";
+    $code += "        except (RuntimeError,ValueError) as exc:\\n";
+    $code += "            skipped.append(shape+' ('+str(exc)+')')\\n";
+    $code += "    rows.sort(key=lambda row:(-row['score'],row['shape'],row['index']))\\n";
+    $code += "    _mtl_skin_state['rows']=rows; _mtl_skin_state['meshes']=meshes\\n";
+    $code += "    labels=['%.3f | %s.vtx[%d] | %s'%(row['score'],row['shape'],row['index'],row['influence']) for row in rows]\\n";
+    $code += "    if labels: cmds.textScrollList('mtlSkinWeightResults',e=True,append=labels)\\n";
+    $code += "    cmds.text('mtlSkinWeightStatus',e=True,label='Meshes: %d | Candidates: %d | Threshold: %.3f'%(scanned,len(rows),threshold))\\n";
+    $code += "    if rows: mtl_skin_highlight(True)\\n";
+    $code += "    for message in skipped: cmds.warning('Weight scan: '+message)\\n";
+    $code += "def mtl_skin_select_all():\\n";
+    $code += "    count=cmds.textScrollList('mtlSkinWeightResults',q=True,numberOfItems=True) or 0\\n";
+    $code += "    if count:\\n";
+    $code += "        cmds.textScrollList('mtlSkinWeightResults',e=True,selectIndexedItem=list(range(1,count+1)))\\n";
+    $code += "        mtl_skin_highlight()\\n";
+    $code += "def mtl_skin_lock_indices(skin,cluster):\\n";
+    $code += "    locked=[]\\n";
+    $code += "    for physical,influence in enumerate(skin.influenceObjects()):\\n";
+    $code += "        node=influence.fullPathName(); logical=skin.indexForInfluenceObject(influence)\\n";
+    $code += "        if (cmds.objExists(node+'.liw') and cmds.getAttr(node+'.liw')) or cmds.getAttr(cluster+'.lockWeights[%d]'%logical):\\n";
+    $code += "            locked.append(physical)\\n";
+    $code += "    return locked\\n";
+    $code += "def mtl_skin_project_unlocked(current,proposal,locked):\\n";
+    $code += "    free=[k for k in range(len(current)) if k not in locked]\\n";
+    $code += "    remaining=sum(current[k] for k in free)\\n";
+    $code += "    total=sum(max(0.0,proposal[k]) for k in free)\\n";
+    $code += "    result=list(current)\\n";
+    $code += "    if remaining<=1e-12 or total<=1e-12: return result\\n";
+    $code += "    for k in free: result[k]=remaining*max(0.0,proposal[k])/total\\n";
+    $code += "    return result\\n";
+    $code += "def mtl_skin_prepare_constrained(components):\\n";
+    $code += "    grouped={}; plans=[]; native=[]\\n";
+    $code += "    for component in components:\\n";
+    $code += "        grouped.setdefault(component.split('.')[0],set()).add(int(component.rsplit('[',1)[1][:-1]))\\n";
+    $code += "    for shape,indices in grouped.items():\\n";
+    $code += "        clusters=list(dict.fromkeys(cmds.ls(cmds.listHistory(shape) or [],type='skinCluster') or []))\\n";
+    $code += "        if len(clusters)!=1: raise RuntimeError('Expected one skinCluster: '+shape)\\n";
+    $code += "        cluster=clusters[0]\\n";
+    $code += "        sel=om.MSelectionList(); sel.add(cluster)\\n";
+    $code += "        skin=oma.MFnSkinCluster(sel.getDependNode(0))\\n";
+    $code += "        locked=set(mtl_skin_lock_indices(skin,cluster))\\n";
+    $code += "        if not locked:\\n";
+    $code += "            native.extend(shape+'.vtx[%d]'%i for i in sorted(indices))\\n";
+    $code += "            continue\\n";
+    $code += "        path,mesh,topology=mtl_skin_identity(shape)\\n";
+    $code += "        fn=om.MFnSingleIndexedComponent(); component=fn.create(om.MFn.kMeshVertComponent)\\n";
+    $code += "        fn.addElements(list(range(mesh.numVertices)))\\n";
+    $code += "        weights,count=skin.getWeights(path,component)\\n";
+    $code += "        free=[k for k in range(count) if k not in locked]\\n";
+    $code += "        if len(free)<2:\\n";
+    $code += "            cmds.warning('No adjustable unlocked weight ratios: '+shape)\\n";
+    $code += "            continue\\n";
+    $code += "        original=[[weights[i*count+k] for k in range(count)] for i in range(mesh.numVertices)]\\n";
+    $code += "        ratios={}; adjacent={}\\n";
+    $code += "        for i,row in enumerate(original):\\n";
+    $code += "            total=sum(row[k] for k in free)\\n";
+    $code += "            if total>1e-12 and all(math.isfinite(w) and w>=0 for w in row):\\n";
+    $code += "                ratios[i]=[row[k]/total for k in free]\\n";
+    $code += "        iterator=om.MItMeshVertex(path)\\n";
+    $code += "        while not iterator.isDone():\\n";
+    $code += "            i=iterator.index()\\n";
+    $code += "            adjacent[i]=[j for j in iterator.getConnectedVertices() if j in ratios]\\n";
+    $code += "            iterator.next()\\n";
+    $code += "        active=set(indices)&set(ratios)\\n";
+    $code += "        # Only solve regions connected to unselected, usable boundary vertices.\\n";
+    $code += "        usable=set(); pending=set(active)\\n";
+    $code += "        while pending:\\n";
+    $code += "            first=pending.pop(); region={first}; stack=[first]; anchored=False\\n";
+    $code += "            while stack:\\n";
+    $code += "                i=stack.pop()\\n";
+    $code += "                for j in adjacent[i]:\\n";
+    $code += "                    if j not in active: anchored=True\\n";
+    $code += "                    elif j in pending:\\n";
+    $code += "                        pending.remove(j); region.add(j); stack.append(j)\\n";
+    $code += "            if anchored: usable.update(region)\\n";
+    $code += "        if active-usable: cmds.warning('Skipped vertices without an unlocked boundary: '+shape)\\n";
+    $code += "        values={i:list(v) for i,v in ratios.items()}\\n";
+    $code += "        for iteration in range(200):\\n";
+    $code += "            updates={}; delta=0.0\\n";
+    $code += "            for i in usable:\\n";
+    $code += "                neighbors=adjacent[i]\\n";
+    $code += "                if not neighbors: continue\\n";
+    $code += "                value=[sum(values[j][k] for j in neighbors)/len(neighbors) for k in range(len(free))]\\n";
+    $code += "                delta=max(delta,max(abs(a-b) for a,b in zip(values[i],value)))\\n";
+    $code += "                updates[i]=value\\n";
+    $code += "            values.update(updates)\\n";
+    $code += "            if delta<1e-7: break\\n";
+    $code += "        influences=[p.fullPathName() for p in skin.influenceObjects()]\\n";
+    $code += "        for i in sorted(usable):\\n";
+    $code += "            proposal=list(original[i])\\n";
+    $code += "            for slot,k in enumerate(free): proposal[k]=values[i][slot]\\n";
+    $code += "            result=mtl_skin_project_unlocked(original[i],proposal,locked)\\n";
+    $code += "            if any(abs(result[k]-original[i][k])>1e-10 for k in free):\\n";
+    $code += "                plans.append((cluster,shape+'.vtx[%d]'%i,[(influences[k],result[k]) for k in free]))\\n";
+    $code += "    return plans,native\\n";
+    $code += "def mtl_skin_unlock_influences(components,restore):\\n";
+    $code += "    clusters=set()\\n";
+    $code += "    for shape in set(c.split('.')[0] for c in components):\\n";
+    $code += "        clusters.update(cmds.ls(cmds.listHistory(shape) or [],type='skinCluster') or [])\\n";
+    $code += "    seen=set()\\n";
+    $code += "    def unlock(plug):\\n";
+    $code += "        if plug in seen or not cmds.objExists(plug): return\\n";
+    $code += "        seen.add(plug)\\n";
+    $code += "        if not cmds.getAttr(plug): return\\n";
+    $code += "        if not cmds.getAttr(plug,settable=True):\\n";
+    $code += "            raise RuntimeError('Cannot temporarily unlock influence: '+plug)\\n";
+    $code += "        value=cmds.getAttr(plug)\\n";
+    $code += "        restore.append((plug,value))\\n";
+    $code += "        cmds.setAttr(plug,False)\\n";
+    $code += "    for cluster in clusters:\\n";
+    $code += "        sel=om.MSelectionList(); sel.add(cluster)\\n";
+    $code += "        skin=oma.MFnSkinCluster(sel.getDependNode(0))\\n";
+    $code += "        influences=skin.influenceObjects()\\n";
+    $code += "        for influence in influences: unlock(influence.fullPathName()+'.liw')\\n";
+    $code += "        for influence in influences:\\n";
+    $code += "            logical=skin.indexForInfluenceObject(influence)\\n";
+    $code += "            unlock(cluster+'.lockWeights[%d]'%logical)\\n";
+    $code += "def mtl_skin_hammer():\\n";
+    $code += "    if _mtl_skin_state.get('mode')=='symmetry':\\n";
+    $code += "        mtl_skin_symmetry_fix()\\n";
+    $code += "        return\\n";
+    $code += "    selected=cmds.textScrollList('mtlSkinWeightResults',q=True,selectIndexedItem=True) or []\\n";
+    $code += "    if not selected:\\n";
+    $code += "        cmds.warning('Select candidates in the results list before using Hammer.')\\n";
+    $code += "        return\\n";
+    $code += "    rows=[_mtl_skin_state['rows'][i-1] for i in selected]\\n";
+    $code += "    cache={}\\n";
+    $code += "    components=[mtl_skin_resolve(row,cache) for row in rows]\\n";
+    $code += "    if any(component is None for component in components):\\n";
+    $code += "        cmds.warning('Results are stale. Scan the model again.')\\n";
+    $code += "        return\\n";
+    $code += "    shapes=[]\\n";
+    $code += "    for uuid in _mtl_skin_state['meshes']:\\n";
+    $code += "        paths=cmds.ls(uuid,long=True) or []\\n";
+    $code += "        if len(paths)==1: shapes.append(paths[0])\\n";
+    $code += "    if not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before using Weight Hammer with lock protection.')\\n";
+    $code += "        return\\n";
+    $code += "    ignore_locks=cmds.checkBox('mtlSkinIgnoreLocks',q=True,value=True)\\n";
+    $code += "    try: plans,native=([],components) if ignore_locks else mtl_skin_prepare_constrained(components)\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        cmds.warning('Could not read influence locks: '+str(exc))\\n";
+    $code += "        return\\n";
+    $code += "    failure=None; restore=[]\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Hammer Weight Candidates')\\n";
+    $code += "    try:\\n";
+    $code += "        cmds.selectMode(component=True); cmds.selectType(polymeshVertex=True)\\n";
+    $code += "        cmds.hilite(list(dict.fromkeys(c.split('.')[0] for c in components)),replace=True)\\n";
+    $code += "        for cluster,component,values in plans:\\n";
+    $code += "            cmds.skinPercent(cluster,component,transformValue=values,normalize=False)\\n";
+    $code += "        if native:\\n";
+    $code += "            cmds.select(native,replace=True)\\n";
+    $code += "            if ignore_locks: mtl_skin_unlock_influences(native,restore)\\n";
+    $code += "            mel.eval('weightHammerVerts;')\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        failure='Weight Hammer failed; the operation was reverted: '+str(exc)\\n";
+    $code += "    finally:\\n";
+    $code += "        for plug,value in reversed(restore):\\n";
+    $code += "            try: cmds.setAttr(plug,value)\\n";
+    $code += "            except RuntimeError: failure='Could not restore influence locks; the operation was reverted.'\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo()\\n";
+    $code += "        cmds.warning(failure)\\n";
+    $code += "    mtl_skin_scan(shapes)\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlInitSkinSymmetryCheck()
+{
+    string $code = "";
+    $code += "def mtl_skin_result_mode(mode):\\n";
+    $code += "    _mtl_skin_state['mode']=mode\\n";
+    $code += "def mtl_skin_apply(mode,all_rows=False):\\n";
+    $code += "    if _mtl_skin_state.get('mode')!=mode:\\n";
+    $code += "        cmds.warning('Run Scan for this check before applying its correction.')\\n";
+    $code += "        return\\n";
+    $code += "    if all_rows: mtl_skin_select_all()\\n";
+    $code += "    if mode=='symmetry': mtl_skin_symmetry_fix()\\n";
+    $code += "    else: mtl_skin_hammer()\\n";
+    $code += "def mtl_skin_symmetry_settings():\\n";
+    $code += "    axis=cmds.radioButtonGrp('mtlSkinSymmetryAxis',q=True,select=True)-1\\n";
+    $code += "    inverse=cmds.radioButtonGrp('mtlSkinSymmetryDirection',q=True,select=True)==2\\n";
+    $code += "    position=cmds.floatSliderGrp('mtlSkinSymmetryPosition',q=True,value=True)\\n";
+    $code += "    weight=cmds.floatSliderGrp('mtlSkinSymmetryWeight',q=True,value=True)\\n";
+    $code += "    if position<=0 or weight<0: raise ValueError('Position tolerance must be positive; weight tolerance must be non-negative.')\\n";
+    $code += "    return axis,inverse,position,weight\\n";
+    $code += "def mtl_skin_mirror_pairs(points,axis,inverse,tolerance):\\n";
+    $code += "    from math import floor\\n";
+    $code += "    cells={}; targets=[]; result={}\\n";
+    $code += "    for i,p in enumerate(points):\\n";
+    $code += "        source=p[axis]<-tolerance if inverse else p[axis]>tolerance\\n";
+    $code += "        target=p[axis]>tolerance if inverse else p[axis]<-tolerance\\n";
+    $code += "        if source:\\n";
+    $code += "            key=tuple(int(floor(v/tolerance)) for v in p)\\n";
+    $code += "            cells.setdefault(key,[]).append(i)\\n";
+    $code += "        elif target: targets.append(i)\\n";
+    $code += "    for i in targets:\\n";
+    $code += "        p=list(points[i]); p[axis]=-p[axis]\\n";
+    $code += "        key=tuple(int(floor(v/tolerance)) for v in p)\\n";
+    $code += "        candidates=[]\\n";
+    $code += "        for x in (-1,0,1):\\n";
+    $code += "            for y in (-1,0,1):\\n";
+    $code += "                for z in (-1,0,1):\\n";
+    $code += "                    for j in cells.get((key[0]+x,key[1]+y,key[2]+z),[]):\\n";
+    $code += "                        if sum((p[k]-points[j][k])**2 for k in range(3))<=tolerance*tolerance: candidates.append(j)\\n";
+    $code += "        result[i]=candidates[0] if len(candidates)==1 else None\\n";
+    $code += "    used={}\\n";
+    $code += "    for i,j in result.items():\\n";
+    $code += "        if j is not None: used.setdefault(j,[]).append(i)\\n";
+    $code += "    for group in used.values():\\n";
+    $code += "        if len(group)>1:\\n";
+    $code += "            for i in group: result[i]=None\\n";
+    $code += "    return result\\n";
+    $code += "def mtl_skin_native_mirror(shape,cluster,path,mesh,weights,count,axis,inverse):\\n";
+    $code += "    temporary=None; temp_skin=None\\n";
+    $code += "    previous=cmds.ls(sl=True,long=True) or []\\n";
+    $code += "    poses=set(cmds.ls(type='dagPose') or [])\\n";
+    $code += "    try:\\n";
+    $code += "        # Copy only this shape; do not duplicate its rig or upstream history.\\n";
+    $code += "        temporary=cmds.createNode('transform',name='mtl_symmetryReference#',skipSelect=True)\\n";
+    $code += "        parent_sel=om.MSelectionList(); parent_sel.add(temporary)\\n";
+    $code += "        clone=om.MFnMesh().copy(path.node(),parent_sel.getDependNode(0))\\n";
+    $code += "        temp_shape=om.MFnDagNode(clone).fullPathName()\\n";
+    $code += "        source_influences=oma.MFnSkinCluster(mtl_skin_depend_node(cluster)).influenceObjects()\\n";
+    $code += "        proxies=[]\\n";
+    $code += "        for influence in source_influences:\\n";
+    $code += "            proxy=cmds.createNode('joint',parent=temporary,name='mtl_symmetryInfluence#',skipSelect=True)\\n";
+    $code += "            cmds.xform(proxy,worldSpace=True,matrix=list(influence.inclusiveMatrix()*path.inclusiveMatrixInverse()))\\n";
+    $code += "            proxies.append(cmds.ls(proxy,long=True)[0])\\n";
+    $code += "        temp_skin=cmds.skinCluster(proxies,temp_shape,toSelectedBones=True,ignoreBindPose=True,normalizeWeights=0,maximumInfluences=max(1,count),obeyMaxInfluences=False,name='mtl_symmetrySkin#')[0]\\n";
+    $code += "        temp_fn=oma.MFnSkinCluster(mtl_skin_depend_node(temp_skin))\\n";
+    $code += "        temp_influences=temp_fn.influenceObjects()\\n";
+    $code += "        original_index={name:i for i,name in enumerate(proxies)}\\n";
+    $code += "        order=[original_index[p.fullPathName()] for p in temp_influences]\\n";
+    $code += "        for influence in temp_influences:\\n";
+    $code += "            logical=temp_fn.indexForInfluenceObject(influence)\\n";
+    $code += "            plug=temp_skin+'.lockWeights[%d]'%logical\\n";
+    $code += "            for source in cmds.listConnections(plug,source=True,destination=False,plugs=True) or []:\\n";
+    $code += "                cmds.disconnectAttr(source,plug)\\n";
+    $code += "            cmds.setAttr(plug,False)\\n";
+    $code += "        cmds.setAttr(temp_skin+'.maintainMaxInfluences',False)\\n";
+    $code += "        comp_fn=om.MFnSingleIndexedComponent(); comp=comp_fn.create(om.MFn.kMeshVertComponent)\\n";
+    $code += "        comp_fn.addElements(list(range(mesh.numVertices)))\\n";
+    $code += "        temp_sel=om.MSelectionList(); temp_sel.add(temp_shape); temp_path=temp_sel.getDagPath(0)\\n";
+    $code += "        seeded=om.MDoubleArray([weights[i*count+k] for i in range(mesh.numVertices) for k in order])\\n";
+    $code += "        temp_fn.setWeights(temp_path,comp,om.MIntArray(list(range(count))),seeded,False)\\n";
+    $code += "        cmds.copySkinWeights(sourceSkin=temp_skin,destinationSkin=temp_skin,mirrorMode=('YZ','XZ','XY')[axis],mirrorInverse=inverse,surfaceAssociation='closestComponent',influenceAssociation=['oneToOne'],sampleSpace=1,smooth=False,normalize=True,noBlendWeight=True)\\n";
+    $code += "        mirrored,mirrored_count=temp_fn.getWeights(temp_path,comp)\\n";
+    $code += "        expected=[[0.0]*count for i in range(mesh.numVertices)]\\n";
+    $code += "        for i in range(mesh.numVertices):\\n";
+    $code += "            for physical,original in enumerate(order): expected[i][original]=mirrored[i*mirrored_count+physical]\\n";
+    $code += "        return expected\\n";
+    $code += "    finally:\\n";
+    $code += "        if temporary and cmds.objExists(temporary): cmds.delete(temporary)\\n";
+    $code += "        if temp_skin and cmds.objExists(temp_skin): cmds.delete(temp_skin)\\n";
+    $code += "        for pose in set(cmds.ls(type='dagPose') or [])-poses:\\n";
+    $code += "            if cmds.objExists(pose): cmds.delete(pose)\\n";
+    $code += "        remaining=[item for item in previous if cmds.objExists(item)]\\n";
+    $code += "        if remaining: cmds.select(remaining,replace=True)\\n";
+    $code += "        else: cmds.select(clear=True)\\n";
+    $code += "def mtl_skin_depend_node(name):\\n";
+    $code += "    selected=om.MSelectionList(); selected.add(name)\\n";
+    $code += "    return selected.getDependNode(0)\\n";
+    $code += "def mtl_skin_symmetry_build(shapes):\\n";
+    $code += "    axis,inverse,position,tolerance=mtl_skin_symmetry_settings()\\n";
+    $code += "    ignore=cmds.checkBox('mtlSkinIgnoreLocks',q=True,value=True)\\n";
+    $code += "    rows=[]; meshes=[]\\n";
+    $code += "    for shape in shapes:\\n";
+    $code += "        try:\\n";
+    $code += "            clusters=list(dict.fromkeys(cmds.ls(cmds.listHistory(shape) or [],type='skinCluster') or []))\\n";
+    $code += "            if len(clusters)!=1:\\n";
+    $code += "                cmds.warning('Symmetry check requires one skinCluster: '+shape)\\n";
+    $code += "                continue\\n";
+    $code += "            cluster=clusters[0]; skin=oma.MFnSkinCluster(mtl_skin_depend_node(cluster))\\n";
+    $code += "            path,mesh,topology=mtl_skin_identity(shape)\\n";
+    $code += "            point_values=mesh.getPoints(om.MSpace.kObject)\\n";
+    $code += "            points=[tuple(p[k] for k in range(3)) for p in point_values]\\n";
+    $code += "            pairs=mtl_skin_mirror_pairs(points,axis,inverse,position)\\n";
+    $code += "            fn=om.MFnSingleIndexedComponent(); comp=fn.create(om.MFn.kMeshVertComponent)\\n";
+    $code += "            fn.addElements(list(range(mesh.numVertices)))\\n";
+    $code += "            weights,count=skin.getWeights(path,comp)\\n";
+    $code += "            if not count: continue\\n";
+    $code += "            names=[p.fullPathName() for p in skin.influenceObjects()]\\n";
+    $code += "            locked=set() if ignore else set(mtl_skin_lock_indices(skin,cluster))\\n";
+    $code += "            free=[k for k in range(count) if k not in locked]\\n";
+    $code += "            expected=mtl_skin_native_mirror(shape,cluster,path,mesh,weights,count,axis,inverse) if any(j is not None for j in pairs.values()) else None\\n";
+    $code += "            uuid=cmds.ls(shape,uuid=True)[0]; skin_uuid=cmds.ls(cluster,uuid=True)[0]\\n";
+    $code += "            meshes.append(uuid)\\n";
+    $code += "            for i,j in pairs.items():\\n";
+    $code += "                original=[weights[i*count+k] for k in range(count)]\\n";
+    $code += "                base={'uuid':uuid,'skin_uuid':skin_uuid,'count':mesh.numVertices,'topology':topology,'index':i,'shape':shape,'cluster':cluster,'pair':j}\\n";
+    $code += "                if j is None:\\n";
+    $code += "                    base.update(score=0.0,influence='No unique mirrored vertex',expected=None,values=None)\\n";
+    $code += "                    rows.append(base); continue\\n";
+    $code += "                desired=expected[i]\\n";
+    $code += "                if not all(math.isfinite(v) and v>=0 for v in original+desired):\\n";
+    $code += "                    base.update(score=0.0,influence='Invalid weights',expected=None,values=None); rows.append(base); continue\\n";
+    $code += "                projected=mtl_skin_project_unlocked(original,desired,locked)\\n";
+    $code += "                differences=[abs(original[k]-projected[k]) if k in free else 0.0 for k in range(count)]\\n";
+    $code += "                score=max(differences)\\n";
+    $code += "                if score>tolerance:\\n";
+    $code += "                    influence=max(range(count),key=lambda k:differences[k])\\n";
+    $code += "                    base.update(score=score,influence=names[influence],expected=desired,values=[(names[k],projected[k]) for k in free])\\n";
+    $code += "                    rows.append(base)\\n";
+    $code += "        except (RuntimeError,ValueError) as exc:\\n";
+    $code += "            cmds.warning('Symmetry scan: '+shape+' | '+str(exc))\\n";
+    $code += "    return rows,meshes\\n";
+    $code += "def mtl_skin_symmetry_scan(shapes=None):\\n";
+    $code += "    if shapes is None: shapes=mtl_skin_shapes(cmds.ls(sl=True,long=True) or [])\\n";
+    $code += "    if not shapes:\\n";
+    $code += "        cmds.warning('Select bound polygon models.')\\n";
+    $code += "        return\\n";
+    $code += "    try: mtl_skin_symmetry_settings()\\n";
+    $code += "    except ValueError as exc:\\n";
+    $code += "        cmds.warning(str(exc)); return\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Check Skin Weight Symmetry')\\n";
+    $code += "    try: rows,meshes=mtl_skin_symmetry_build(shapes)\\n";
+    $code += "    finally: cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    rows.sort(key=lambda row:(row['values'] is None,-row['score'],row['shape'],row['index']))\\n";
+    $code += "    mtl_skin_result_mode('symmetry')\\n";
+    $code += "    _mtl_skin_state['rows']=rows; _mtl_skin_state['meshes']=meshes\\n";
+    $code += "    cmds.textScrollList('mtlSkinWeightResults',e=True,removeAll=True)\\n";
+    $code += "    labels=[]\\n";
+    $code += "    for row in rows:\\n";
+    $code += "        pair='vtx[%d]'%row['pair'] if row['pair'] is not None else 'unmatched'\\n";
+    $code += "        labels.append('%.4f | %s.vtx[%d] <- %s | %s'%(row['score'],row['shape'],row['index'],pair,row['influence']))\\n";
+    $code += "    if labels: cmds.textScrollList('mtlSkinWeightResults',e=True,append=labels)\\n";
+    $code += "    cmds.text('mtlSkinWeightStatus',e=True,label='Symmetry | Meshes: %d | Differences: %d | Unmatched: %d'%(len(meshes),sum(row['values'] is not None for row in rows),sum(row['values'] is None for row in rows)))\\n";
+    $code += "    if rows: mtl_skin_highlight(True)\\n";
+    $code += "def mtl_skin_symmetry_fix():\\n";
+    $code += "    indices=cmds.textScrollList('mtlSkinWeightResults',q=True,selectIndexedItem=True) or []\\n";
+    $code += "    if not indices:\\n";
+    $code += "        cmds.warning('Select symmetry results in the list.')\\n";
+    $code += "        return\\n";
+    $code += "    if _mtl_skin_state.get('mode')!='symmetry':\\n";
+    $code += "        cmds.warning('Run the symmetry scan first.')\\n";
+    $code += "        return\\n";
+    $code += "    if not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before applying symmetry fixes.')\\n";
+    $code += "        return\\n";
+    $code += "    selected=[_mtl_skin_state['rows'][i-1] for i in indices]\\n";
+    $code += "    cache={}\\n";
+    $code += "    if any(mtl_skin_resolve(row,cache) is None for row in selected):\\n";
+    $code += "        cmds.warning('Results are stale. Run the symmetry scan again.')\\n";
+    $code += "        return\\n";
+    $code += "    keys=set((row['uuid'],row['index']) for row in selected if row['values'] is not None)\\n";
+    $code += "    shapes=[]\\n";
+    $code += "    for uuid in _mtl_skin_state['meshes']:\\n";
+    $code += "        paths=cmds.ls(uuid,long=True) or []\\n";
+    $code += "        if len(paths)==1: shapes.append(paths[0])\\n";
+    $code += "    restore=[]; failure=None; fixed=0\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Fix Skin Weight Symmetry')\\n";
+    $code += "    try:\\n";
+    $code += "        # Refresh reference weights before editing to avoid applying stale values.\\n";
+    $code += "        fresh,meshes=mtl_skin_symmetry_build(shapes)\\n";
+    $code += "        plans=[row for row in fresh if (row['uuid'],row['index']) in keys and row['values']]\\n";
+    $code += "        components=[row['shape']+'.vtx[%d]'%row['index'] for row in plans]\\n";
+    $code += "        if components and cmds.checkBox('mtlSkinIgnoreLocks',q=True,value=True):\\n";
+    $code += "            mtl_skin_unlock_influences(components,restore)\\n";
+    $code += "        for row in plans:\\n";
+    $code += "            cmds.skinPercent(row['cluster'],row['shape']+'.vtx[%d]'%row['index'],transformValue=row['values'],normalize=False)\\n";
+    $code += "            fixed+=1\\n";
+    $code += "    except (RuntimeError,ValueError) as exc:\\n";
+    $code += "        failure=str(exc)\\n";
+    $code += "    finally:\\n";
+    $code += "        for plug,value in reversed(restore):\\n";
+    $code += "            try: cmds.setAttr(plug,value)\\n";
+    $code += "            except RuntimeError: failure='Could not restore influence locks.'\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo(); cmds.warning('Symmetry fix reverted: '+failure)\\n";
+    $code += "    else: print('Fixed symmetry weights on %d vertices.'%fixed)\\n";
+    $code += "    mtl_skin_symmetry_scan(shapes)\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlManageBindPose(int $reset)
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "def mtl_bind_pose_targets():\\n";
+    $code += "    selection=cmds.ls(sl=True,long=True,objectsOnly=True) or []\\n";
+    $code += "    clusters=set()\\n";
+    $code += "    for node in selection:\\n";
+    $code += "        if cmds.nodeType(node)=='skinCluster':\\n";
+    $code += "            clusters.add(node); continue\\n";
+    $code += "        if not cmds.objectType(node,isAType='dagNode'): continue\\n";
+    $code += "        nodes=[node]+(cmds.listRelatives(node,allDescendents=True,fullPath=True) or [])\\n";
+    $code += "        for child in nodes:\\n";
+    $code += "            if cmds.nodeType(child)=='joint':\\n";
+    $code += "                clusters.update(cmds.listConnections(child,source=False,destination=True,type='skinCluster') or [])\\n";
+    $code += "            elif cmds.nodeType(child) in ('mesh','nurbsCurve','nurbsSurface'):\\n";
+    $code += "                clusters.update(cmds.ls(cmds.listHistory(child) or [],type='skinCluster') or [])\\n";
+    $code += "    return sorted(clusters)\\n";
+    $code += "def mtl_bind_pose_nodes(cluster):\\n";
+    $code += "    influences=cmds.skinCluster(cluster,q=True,influence=True) or []\\n";
+    $code += "    poses=set(cmds.listConnections(cluster+'.bindPose',source=True,destination=False,type='dagPose') or [])\\n";
+    $code += "    for influence in influences:\\n";
+    $code += "        poses.update(cmds.listConnections(influence,type='dagPose') or [])\\n";
+    $code += "    return sorted(p for p in poses if cmds.getAttr(p+'.bindPose'))\\n";
+    $code += "def mtl_manage_bind_pose(reset):\\n";
+    $code += "    clusters=mtl_bind_pose_targets()\\n";
+    $code += "    if not clusters:\\n";
+    $code += "        cmds.warning('Select bound joints, a joint hierarchy, or a skinned model.')\\n";
+    $code += "        return\\n";
+    $code += "    if not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before editing bind poses.')\\n";
+    $code += "        return\\n";
+    $code += "    poses=set()\\n";
+    $code += "    for cluster in clusters: poses.update(mtl_bind_pose_nodes(cluster))\\n";
+    $code += "    if not reset and not poses:\\n";
+    $code += "        cmds.warning('No bind pose nodes found for the selection.')\\n";
+    $code += "        return\\n";
+    $code += "    selection=cmds.ls(sl=True,long=True) or []\\n";
+    $code += "    failure=None; changed=set()\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Reset Bind Pose' if reset else 'Delete Bind Pose')\\n";
+    $code += "    try:\\n";
+    $code += "        cmds.select(selection,replace=True)\\n";
+    $code += "        if not reset:\\n";
+    $code += "            cmds.delete(sorted(poses))\\n";
+    $code += "            changed=poses\\n";
+    $code += "        else:\\n";
+    $code += "            for pose in sorted(poses):\\n";
+    $code += "                members=cmds.dagPose(pose,q=True,members=True) or []\\n";
+    $code += "                if members:\\n";
+    $code += "                    cmds.dagPose(members,reset=True,name=pose)\\n";
+    $code += "                    changed.add(pose)\\n";
+    $code += "            for cluster in clusters:\\n";
+    $code += "                influences=cmds.skinCluster(cluster,q=True,influence=True) or []\\n";
+    $code += "                if not influences: continue\\n";
+    $code += "                attached=cmds.listConnections(cluster+'.bindPose',source=True,destination=False,type='dagPose') or []\\n";
+    $code += "                candidates=[p for p in attached if cmds.getAttr(p+'.bindPose')]\\n";
+    $code += "                if not candidates: candidates=mtl_bind_pose_nodes(cluster)\\n";
+    $code += "                if candidates:\\n";
+    $code += "                    pose=candidates[0]\\n";
+    $code += "                    existing=set(cmds.ls(cmds.dagPose(pose,q=True,members=True) or [],long=True) or [])\\n";
+    $code += "                    missing=[j for j in cmds.ls(influences,long=True) if j not in existing]\\n";
+    $code += "                    if missing: cmds.dagPose(missing,addToPose=True,name=pose)\\n";
+    $code += "                    members=cmds.dagPose(pose,q=True,members=True) or []\\n";
+    $code += "                    if members: cmds.dagPose(members,reset=True,name=pose)\\n";
+    $code += "                else:\\n";
+    $code += "                    pose=cmds.dagPose(influences,save=True,bindPose=True,name='bindPose#')\\n";
+    $code += "                if not cmds.isConnected(pose+'.message',cluster+'.bindPose'):\\n";
+    $code += "                    cmds.connectAttr(pose+'.message',cluster+'.bindPose',force=True)\\n";
+    $code += "                changed.add(pose)\\n";
+    $code += "            renamed=set()\\n";
+    $code += "            for pose in sorted(changed):\\n";
+    $code += "                namespace,separator,leaf=pose.rpartition(':')\\n";
+    $code += "                standard=leaf=='bindPose' or (leaf.startswith('bindPose') and leaf[8:].isdigit())\\n";
+    $code += "                if not standard: pose=cmds.rename(pose,(namespace+separator if separator else '')+'bindPose#')\\n";
+    $code += "                renamed.add(pose)\\n";
+    $code += "            changed=renamed\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        failure=str(exc)\\n";
+    $code += "    finally:\\n";
+    $code += "        remaining=[n for n in selection if cmds.objExists(n)]\\n";
+    $code += "        if remaining: cmds.select(remaining,replace=True)\\n";
+    $code += "        else: cmds.select(clear=True)\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo()\\n";
+    $code += "        cmds.warning('Bind pose operation reverted: '+failure)\\n";
+    $code += "    else:\\n";
+    $code += "        print(('Reset' if reset else 'Deleted')+' %d bind pose node(s).'%len(changed))\\n";
+    $code += ("mtl_manage_bind_pose(" + $reset + ")\\n");
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlResetJointChannels()
+{
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "def mtl_reset_joint_channels():\\n";
+    $code += "    selected=cmds.ls(selection=True,long=True,objectsOnly=True,type='joint') or []\\n";
+    $code += "    joints=set()\\n";
+    $code += "    for joint in selected:\\n";
+    $code += "        joints.add(joint)\\n";
+    $code += "        joints.update(cmds.listRelatives(joint,allDescendents=True,type='joint',fullPath=True) or [])\\n";
+    $code += "    if not joints:\\n";
+    $code += "        cmds.warning('Select one or more joints. The selected joints and their descendants will be reset.')\\n";
+    $code += "        return\\n";
+    $code += "    changed=0; skipped=0\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Reset Joint Rotation And Scale')\\n";
+    $code += "    try:\\n";
+    $code += "        for joint in sorted(joints,key=lambda name:name.count('|')):\\n";
+    $code += "            for name,value in [('rotate'+axis,0.0) for axis in 'XYZ']+[('scale'+axis,1.0) for axis in 'XYZ']:\\n";
+    $code += "                plug=joint+'.'+name\\n";
+    $code += "                if cmds.getAttr(plug,lock=True) or not cmds.getAttr(plug,settable=True) or cmds.listConnections(plug,source=True,destination=False):\\n";
+    $code += "                    skipped+=1\\n";
+    $code += "                    cmds.warning('Skipped locked or driven channel: '+plug)\\n";
+    $code += "                    continue\\n";
+    $code += "                try:\\n";
+    $code += "                    if abs(cmds.getAttr(plug)-value)>1e-12:\\n";
+    $code += "                        cmds.setAttr(plug,value); changed+=1\\n";
+    $code += "                except RuntimeError:\\n";
+    $code += "                    skipped+=1\\n";
+    $code += "                    cmds.warning('Could not reset channel: '+plug)\\n";
+    $code += "    finally:\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    print('Joint reset: %d joints, %d channels changed, %d channels skipped.'%(len(joints),changed,skipped))\\n";
+    $code += "mtl_reset_joint_channels()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlJointRotationToOrient()
+{
+    string $code = "";
+    $code += "import math\\n";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "def mtl_joint_orient_targets():\\n";
+    $code += "    selected=cmds.ls(selection=True,long=True,objectsOnly=True,type='joint') or []\\n";
+    $code += "    joints=set(selected)\\n";
+    $code += "    for joint in selected:\\n";
+    $code += "        joints.update(cmds.listRelatives(joint,allDescendents=True,type='joint',fullPath=True) or [])\\n";
+    $code += "    return sorted(joints,key=lambda name:(name.count('|'),name))\\n";
+    $code += "def mtl_joint_to_orient():\\n";
+    $code += "    joints=mtl_joint_orient_targets()\\n";
+    $code += "    if not joints:\\n";
+    $code += "        cmds.warning('Select joints. Selected joints and descendants are processed.')\\n";
+    $code += "        return\\n";
+    $code += "    if not cmds.undoInfo(query=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before moving rotation to Joint Orient.')\\n";
+    $code += "        return\\n";
+    $code += "    blocked=[]\\n";
+    $code += "    for handle in cmds.ls(type='ikHandle',long=True) or []:\\n";
+    $code += "        chain=cmds.ikHandle(handle,query=True,jointList=True) or []\\n";
+    $code += "        effector=cmds.ikHandle(handle,query=True,endEffector=True)\\n";
+    $code += "        chain.extend(cmds.listRelatives(effector,parent=True,fullPath=True) or [])\\n";
+    $code += "        if set(cmds.ls(chain,long=True) or []) & set(joints):\\n";
+    $code += "            blocked.append('IK chain: '+handle)\\n";
+    $code += "    for joint in joints:\\n";
+    $code += "        if cmds.listConnections(joint,source=True,destination=False,type='animCurve'):\\n";
+    $code += "            blocked.append('Animated joint: '+joint)\\n";
+    $code += "        for attribute in ('rotate','jointOrient'):\\n";
+    $code += "            plugs=[joint+'.'+attribute]+[joint+'.'+attribute+axis for axis in 'XYZ']\\n";
+    $code += "            for plug in plugs:\\n";
+    $code += "                if cmds.getAttr(plug,lock=True) or not cmds.getAttr(plug,settable=True):\\n";
+    $code += "                    blocked.append('Locked or non-settable: '+plug)\\n";
+    $code += "                if cmds.listConnections(plug,source=True,destination=False,plugs=True):\\n";
+    $code += "                    blocked.append('Driven channel: '+plug)\\n";
+    $code += "                if cmds.listConnections(plug,source=False,destination=True,plugs=True):\\n";
+    $code += "                    blocked.append('Channel drives another node: '+plug)\\n";
+    $code += "        for attribute in ('rotatePivot','rotatePivotTranslate','scalePivot','scalePivotTranslate'):\\n";
+    $code += "            if any(abs(v)>1e-10 for v in cmds.getAttr(joint+'.'+attribute)[0]):\\n";
+    $code += "                blocked.append('Non-zero joint pivots: '+joint+'.'+attribute)\\n";
+    $code += "    if blocked:\\n";
+    $code += "        for reason in sorted(set(blocked)): cmds.warning(reason)\\n";
+    $code += "        cmds.warning('No joints changed. Remove the listed drivers or locks before using To JO.')\\n";
+    $code += "        return\\n";
+    $code += "    unit=om.MAngle.uiUnit()\\n";
+    $code += "    plans=[]\\n";
+    $code += "    for joint in joints:\\n";
+    $code += "        rotation=cmds.getAttr(joint+'.rotate')[0]\\n";
+    $code += "        if max(abs(v) for v in rotation)<1e-10: continue\\n";
+    $code += "        orientation=cmds.getAttr(joint+'.jointOrient')[0]\\n";
+    $code += "        rotation_radians=[om.MAngle(v,unit).asRadians() for v in rotation]\\n";
+    $code += "        orientation_radians=[om.MAngle(v,unit).asRadians() for v in orientation]\\n";
+    $code += "        r=om.MEulerRotation(rotation_radians[0],rotation_radians[1],rotation_radians[2],cmds.getAttr(joint+'.rotateOrder'))\\n";
+    $code += "        jo=om.MEulerRotation(orientation_radians[0],orientation_radians[1],orientation_radians[2],om.MEulerRotation.kXYZ)\\n";
+    $code += "        # Maya joint matrix: S * rotateAxis * R * JO * inverseScale * T.\\n";
+    $code += "        combined=om.MEulerRotation.decompose(r.asMatrix()*jo.asMatrix(),om.MEulerRotation.kXYZ)\\n";
+    $code += "        values=[om.MAngle(v,om.MAngle.kRadians).asUnits(unit) for v in (combined.x,combined.y,combined.z)]\\n";
+    $code += "        plans.append((joint,values))\\n";
+    $code += "    if not plans:\\n";
+    $code += "        print('All selected joint rotations are already zero.')\\n";
+    $code += "        return\\n";
+    $code += "    transforms=set(joints)\\n";
+    $code += "    for joint in joints:\\n";
+    $code += "        transforms.update(node for node in (cmds.listRelatives(joint,allDescendents=True,fullPath=True) or []) if cmds.objectType(node,isAType='transform'))\\n";
+    $code += "    matrices={node:cmds.xform(node,query=True,worldSpace=True,matrix=True) for node in transforms}\\n";
+    $code += "    skins=set()\\n";
+    $code += "    for joint in joints:\\n";
+    $code += "        skins.update(cmds.listConnections(joint,source=False,destination=True,type='skinCluster') or [])\\n";
+    $code += "    meshes=set()\\n";
+    $code += "    for skin in skins:\\n";
+    $code += "        for geometry in cmds.skinCluster(skin,query=True,geometry=True) or []:\\n";
+    $code += "            if cmds.nodeType(geometry)=='mesh':\\n";
+    $code += "                meshes.update(cmds.ls(geometry,long=True) or [])\\n";
+    $code += "    point_snapshots={}\\n";
+    $code += "    for mesh in meshes:\\n";
+    $code += "        selection=om.MSelectionList(); selection.add(mesh)\\n";
+    $code += "        mesh_fn=om.MFnMesh(selection.getDagPath(0))\\n";
+    $code += "        point_snapshots[mesh]=[tuple(p[k] for k in range(3)) for p in mesh_fn.getPoints(om.MSpace.kWorld)]\\n";
+    $code += "    selection=cmds.ls(selection=True,long=True) or []\\n";
+    $code += "    failure=None\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Joint Rotation To Joint Orient')\\n";
+    $code += "    try:\\n";
+    $code += "        cmds.select(selection,replace=True)\\n";
+    $code += "        for joint,values in plans:\\n";
+    $code += "            cmds.setAttr(joint+'.jointOrient',values[0],values[1],values[2],type='double3')\\n";
+    $code += "            cmds.setAttr(joint+'.rotate',0,0,0,type='double3')\\n";
+    $code += "        for node,before in matrices.items():\\n";
+    $code += "            after=cmds.xform(node,query=True,worldSpace=True,matrix=True)\\n";
+    $code += "            if any(abs(a-b)>1e-8*max(1,abs(a),abs(b)) for a,b in zip(before,after)):\\n";
+    $code += "                raise RuntimeError('World transform changed: '+node)\\n";
+    $code += "        for mesh,before in point_snapshots.items():\\n";
+    $code += "            selected=om.MSelectionList(); selected.add(mesh)\\n";
+    $code += "            after=om.MFnMesh(selected.getDagPath(0)).getPoints(om.MSpace.kWorld)\\n";
+    $code += "            if len(before)!=len(after) or any(abs(p[k]-q[k])>1e-7*max(1,abs(p[k]),abs(q[k])) for p,q in zip(before,after) for k in range(3)):\\n";
+    $code += "                raise RuntimeError('Skin deformation changed: '+mesh)\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        failure=str(exc)\\n";
+    $code += "    finally:\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo()\\n";
+    $code += "        cmds.warning('To JO reverted: '+failure)\\n";
+    $code += "    else:\\n";
+    $code += "        print('Moved Rotate into Joint Orient on %d joints; pose and skin preserved.'%len(plans))\\n";
+    $code += "mtl_joint_to_orient()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlMirrorJointOrientation()
+{
+    string $code = "";
+    $code += "import math\\n";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "import maya.api.OpenMayaAnim as oma\\n";
+    $code += "def mtl_jm_path(node):\\n";
+    $code += "    selection=om.MSelectionList(); selection.add(node)\\n";
+    $code += "    return selection.getDagPath(0)\\n";
+    $code += "def mtl_jm_node(node):\\n";
+    $code += "    selection=om.MSelectionList(); selection.add(node)\\n";
+    $code += "    return selection.getDependNode(0)\\n";
+    $code += "def mtl_jm_world(node):\\n";
+    $code += "    return om.MMatrix(cmds.xform(node,q=True,worldSpace=True,matrix=True))\\n";
+    $code += "def mtl_jm_position(matrix):\\n";
+    $code += "    return [matrix[12],matrix[13],matrix[14]]\\n";
+    $code += "def mtl_jm_primary(joint,matrix):\\n";
+    $code += "    children=cmds.listRelatives(joint,children=True,type='joint',fullPath=True) or []\\n";
+    $code += "    origin=mtl_jm_position(matrix)\\n";
+    $code += "    if children: end=mtl_jm_position(mtl_jm_world(children[0]))\\n";
+    $code += "    else:\\n";
+    $code += "        parents=cmds.listRelatives(joint,parent=True,type='joint',fullPath=True) or []\\n";
+    $code += "        if not parents: return None\\n";
+    $code += "        parent=mtl_jm_position(mtl_jm_world(parents[0]))\\n";
+    $code += "        end=[origin[k]+origin[k]-parent[k] for k in range(3)]\\n";
+    $code += "    direction=om.MVector(*[end[k]-origin[k] for k in range(3)])\\n";
+    $code += "    if direction.length()<1e-10: return None\\n";
+    $code += "    direction.normalize()\\n";
+    $code += "    scores=[abs(direction*om.MVector(matrix[i*4],matrix[i*4+1],matrix[i*4+2]).normal()) for i in range(3)]\\n";
+    $code += "    return max(range(3),key=lambda k:scores[k])\\n";
+    $code += "def mtl_jm_keep_source_primary(reference,source,primary,mirror_axis):\\n";
+    $code += "    reflected=om.MVector(source[primary*4],source[primary*4+1],source[primary*4+2])\\n";
+    $code += "    reflected[mirror_axis]=-reflected[mirror_axis]\\n";
+    $code += "    actual=om.MVector(reference[primary*4],reference[primary*4+1],reference[primary*4+2])\\n";
+    $code += "    if actual*reflected>=0: return reference\\n";
+    $code += "    values=list(reference)\\n";
+    $code += "    # Two sign flips retain a proper right-handed orientation.\\n";
+    $code += "    secondary=(primary+1)%3\\n";
+    $code += "    for row in (primary,secondary):\\n";
+    $code += "        for column in range(3): values[row*4+column]=-values[row*4+column]\\n";
+    $code += "    return om.MMatrix(values)\\n";
+    $code += "def mtl_jm_guard(nodes):\\n";
+    $code += "    issues=[]\\n";
+    $code += "    for handle in cmds.ls(type='ikHandle',long=True) or []:\\n";
+    $code += "        chain=cmds.ikHandle(handle,q=True,jointList=True) or []\\n";
+    $code += "        effector=cmds.ikHandle(handle,q=True,endEffector=True)\\n";
+    $code += "        chain.extend(cmds.listRelatives(effector,parent=True,fullPath=True) or [])\\n";
+    $code += "        if set(cmds.ls(chain,long=True) or []) & set(nodes): issues.append('IK chain: '+handle)\\n";
+    $code += "    for node in nodes:\\n";
+    $code += "        if cmds.listConnections(node,source=True,destination=False,type='animCurve'):\\n";
+    $code += "            issues.append('Animated node: '+node)\\n";
+    $code += "        attributes=['translate','rotate','scale']\\n";
+    $code += "        if cmds.nodeType(node)=='joint': attributes+=['jointOrient']\\n";
+    $code += "        for attribute in attributes:\\n";
+    $code += "            for suffix in ('','X','Y','Z'):\\n";
+    $code += "                plug=node+'.'+attribute+suffix\\n";
+    $code += "                if cmds.getAttr(plug,lock=True) or not cmds.getAttr(plug,settable=True):\\n";
+    $code += "                    issues.append('Locked or non-settable channel: '+plug)\\n";
+    $code += "                if cmds.listConnections(plug,source=True,destination=False):\\n";
+    $code += "                    # Joint inverseScale connections are not part of these channels.\\n";
+    $code += "                    issues.append('Driven channel: '+plug)\\n";
+    $code += "                if attribute in ('rotate','jointOrient') and cmds.listConnections(plug,source=False,destination=True):\\n";
+    $code += "                    issues.append('Channel drives another node: '+plug)\\n";
+    $code += "        if cmds.nodeType(node)=='joint':\\n";
+    $code += "            if max(abs(v) for v in cmds.getAttr(node+'.rotate')[0])>1e-7:\\n";
+    $code += "                issues.append('Rotate must be zero; use To JO first: '+node)\\n";
+    $code += "            for attribute in ('rotatePivot','rotatePivotTranslate','scalePivot','scalePivotTranslate'):\\n";
+    $code += "                if max(abs(v) for v in cmds.getAttr(node+'.'+attribute)[0])>1e-9:\\n";
+    $code += "                    issues.append('Non-zero joint pivots: '+node)\\n";
+    $code += "        matrix=mtl_jm_world(node)\\n";
+    $code += "        for i in range(3):\\n";
+    $code += "            axis=om.MVector(matrix[i*4],matrix[i*4+1],matrix[i*4+2])\\n";
+    $code += "            if abs(axis.length()-1)>1e-6: issues.append('World scale must be 1 (including parents): '+node)\\n";
+    $code += "        if abs(matrix.det3x3()-1)>1e-6: issues.append('Mirrored scale or shear is not supported: '+node)\\n";
+    $code += "    return sorted(set(issues))\\n";
+    $code += "def mtl_mirror_joint_orient():\\n";
+    $code += "    axis=cmds.radioButtonGrp('mtlJointMirrorPlane',q=True,select=True)-1\\n";
+    $code += "    inverse=cmds.radioButtonGrp('mtlJointMirrorDirection',q=True,select=True)==2\\n";
+    $code += "    behavior=cmds.radioButtonGrp('mtlJointMirrorMode',q=True,select=True)==2\\n";
+    $code += "    tolerance=cmds.floatFieldGrp('mtlJointMirrorTolerance',q=True,value1=True)\\n";
+    $code += "    if tolerance<=0:\\n";
+    $code += "        cmds.warning('Joint mirror tolerance must be positive.'); return\\n";
+    $code += "    selected=cmds.ls(sl=True,long=True,objectsOnly=True,type='joint') or []\\n";
+    $code += "    candidates=set(selected)\\n";
+    $code += "    for joint in selected: candidates.update(cmds.listRelatives(joint,allDescendents=True,type='joint',fullPath=True) or [])\\n";
+    $code += "    sources=sorted(j for j in candidates if (mtl_jm_world(j)[12+axis]<-tolerance if inverse else mtl_jm_world(j)[12+axis]>tolerance))\\n";
+    $code += "    if not sources:\\n";
+    $code += "        cmds.warning('Select joints on the source side of the selected world mirror plane.'); return\\n";
+    $code += "    all_joints=cmds.ls(type='joint',long=True) or []\\n";
+    $code += "    positions={j:mtl_jm_position(mtl_jm_world(j)) for j in all_joints}\\n";
+    $code += "    mapping={}; issues=[]\\n";
+    $code += "    for joint in sources:\\n";
+    $code += "        point=list(positions[joint]); point[axis]=-point[axis]\\n";
+    $code += "        matches=[j for j,p in positions.items() if j not in sources and sum((point[k]-p[k])**2 for k in range(3))<=tolerance*tolerance]\\n";
+    $code += "        if len(matches)!=1: issues.append('No unique symmetric joint: '+joint)\\n";
+    $code += "        else: mapping[joint]=matches[0]\\n";
+    $code += "    if len(set(mapping.values()))!=len(mapping): issues.append('Multiple source joints matched the same target.')\\n";
+    $code += "    for source,target in mapping.items():\\n";
+    $code += "        parents=cmds.listRelatives(source,parent=True,fullPath=True) or []\\n";
+    $code += "        if parents and parents[0] in mapping:\\n";
+    $code += "            target_parent=cmds.listRelatives(target,parent=True,fullPath=True) or []\\n";
+    $code += "            if target_parent!=[mapping[parents[0]]]: issues.append('Joint hierarchy differs: '+target)\\n";
+    $code += "    targets=set(mapping.values()); affected=set(targets)\\n";
+    $code += "    for target in targets:\\n";
+    $code += "        affected.update(n for n in (cmds.listRelatives(target,allDescendents=True,fullPath=True) or []) if cmds.objectType(n,isAType='transform'))\\n";
+    $code += "    issues.extend(mtl_jm_guard(set(sources)|affected))\\n";
+    $code += "    if issues:\\n";
+    $code += "        for issue in sorted(set(issues)): cmds.warning(issue)\\n";
+    $code += "        cmds.warning('No joints changed. Resolve the listed issues and run Apply again.'); return\\n";
+    $code += "    if not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before mirroring joint orientations.'); return\\n";
+    $code += "    before={node:mtl_jm_world(node) for node in affected}\\n";
+    $code += "    skin_records=[]; mesh_points={}\\n";
+    $code += "    for skin in cmds.ls(type='skinCluster') or []:\\n";
+    $code += "        fn=oma.MFnSkinCluster(mtl_jm_node(skin))\\n";
+    $code += "        for influence in fn.influenceObjects():\\n";
+    $code += "            if influence.fullPathName() not in targets: continue\\n";
+    $code += "            index=fn.indexForInfluenceObject(influence)\\n";
+    $code += "            pre=skin+'.bindPreMatrix[%d]'%index\\n";
+    $code += "            if cmds.getAttr(pre,lock=True) or cmds.listConnections(pre,source=True,destination=False):\\n";
+    $code += "                issues.append('Cannot compensate driven/locked bind matrix: '+pre); continue\\n";
+    $code += "            skin_records.append((pre,om.MMatrix(cmds.getAttr(pre)),skin+'.matrix[%d]'%index,om.MMatrix(cmds.getAttr(skin+'.matrix[%d]'%index))))\\n";
+    $code += "            for geometry in cmds.skinCluster(skin,q=True,geometry=True) or []:\\n";
+    $code += "                if cmds.nodeType(geometry)=='mesh':\\n";
+    $code += "                    name=cmds.ls(geometry,long=True)[0]\\n";
+    $code += "                    mesh_points[name]=[tuple(p[k] for k in range(3)) for p in om.MFnMesh(mtl_jm_path(name)).getPoints(om.MSpace.kWorld)]\\n";
+    $code += "    if issues:\\n";
+    $code += "        for issue in sorted(set(issues)): cmds.warning(issue)\\n";
+    $code += "        return\\n";
+    $code += "    selection=cmds.ls(sl=True,long=True) or []\\n";
+    $code += "    temporary=None; mirrored_nodes=[]; failure=None\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Mirror Existing Joint Orientation')\\n";
+    $code += "    try:\\n";
+    $code += "        cmds.select(selection,replace=True)\\n";
+    $code += "        temporary=cmds.createNode('transform',name='mtl_jointMirrorReference#',skipSelect=True)\\n";
+    $code += "        desired={}; signed_primary={}\\n";
+    $code += "        unit=om.MAngle.uiUnit()\\n";
+    $code += "        for source,target in mapping.items():\\n";
+    $code += "            proxy=cmds.createNode('joint',parent=temporary,name='mtl_jointMirrorSource#',skipSelect=True)\\n";
+    $code += "            matrix=mtl_jm_world(source)\\n";
+    $code += "            euler=om.MEulerRotation.decompose(matrix,om.MEulerRotation.kXYZ)\\n";
+    $code += "            angles=[om.MAngle(v,om.MAngle.kRadians).asUnits(unit) for v in (euler.x,euler.y,euler.z)]\\n";
+    $code += "            cmds.setAttr(proxy+'.jointOrient',*angles,type='double3')\\n";
+    $code += "            cmds.setAttr(proxy+'.translate',*positions[source],type='double3')\\n";
+    $code += "            flags={('mirrorYZ','mirrorXZ','mirrorXY')[axis]:True,'mirrorBehavior':behavior}\\n";
+    $code += "            created=cmds.mirrorJoint(proxy,**flags)\\n";
+    $code += "            mirrored_nodes.extend(cmds.ls(created,long=True) or [])\\n";
+    $code += "            mirrored=created[0]\\n";
+    $code += "            desired[target]=mtl_jm_world(mirrored)\\n";
+    $code += "            new_primary=mtl_jm_primary(target,desired[target])\\n";
+    $code += "            source_primary=mtl_jm_primary(source,matrix)\\n";
+    $code += "            if source_primary is None: raise RuntimeError('Cannot determine the source primary axis: '+source)\\n";
+    $code += "            if behavior: desired[target]=mtl_jm_keep_source_primary(desired[target],matrix,source_primary,axis)\\n";
+    $code += "            if behavior:\\n";
+    $code += "                reference=om.MVector(matrix[source_primary*4],matrix[source_primary*4+1],matrix[source_primary*4+2])\\n";
+    $code += "                reference[axis]=-reference[axis]\\n";
+    $code += "                signed_primary[target]=(source_primary,reference)\\n";
+    $code += "            if new_primary!=source_primary:\\n";
+    $code += "                raise RuntimeError('This mode cannot align the source primary axis to the target bone: '+target)\\n";
+    $code += "        for node in sorted(affected,key=lambda n:(n.count('|'),n)):\\n";
+    $code += "            if node in desired:\\n";
+    $code += "                parent=cmds.listRelatives(node,parent=True,fullPath=True) or []\\n";
+    $code += "                local=desired[node]*(mtl_jm_world(parent[0]).inverse() if parent else om.MMatrix())\\n";
+    $code += "                axis_values=cmds.getAttr(node+'.rotateAxis')[0]\\n";
+    $code += "                ra=om.MEulerRotation(*[om.MAngle(v,unit).asRadians() for v in axis_values]).asMatrix()\\n";
+    $code += "                orient=om.MEulerRotation.decompose(ra.inverse()*local,om.MEulerRotation.kXYZ)\\n";
+    $code += "                values=[om.MAngle(v,om.MAngle.kRadians).asUnits(unit) for v in (orient.x,orient.y,orient.z)]\\n";
+    $code += "                cmds.setAttr(node+'.jointOrient',*values,type='double3')\\n";
+    $code += "                cmds.xform(node,worldSpace=True,translation=mtl_jm_position(before[node]))\\n";
+    $code += "            else:\\n";
+    $code += "                cmds.xform(node,worldSpace=True,matrix=list(before[node]))\\n";
+    $code += "        for pre,old_pre,matrix_plug,old_matrix in skin_records:\\n";
+    $code += "            new_matrix=om.MMatrix(cmds.getAttr(matrix_plug))\\n";
+    $code += "            value=old_pre*old_matrix*new_matrix.inverse()\\n";
+    $code += "            cmds.setAttr(pre,*list(value),type='matrix')\\n";
+    $code += "        for node,matrix in before.items():\\n";
+    $code += "            after=mtl_jm_world(node)\\n";
+    $code += "            if node in desired and any(abs(after[i*4+k]-desired[node][i*4+k])>1e-7 for i in range(3) for k in range(3)):\\n";
+    $code += "                raise RuntimeError('Mirrored axes could not be applied: '+node)\\n";
+    $code += "            if node in signed_primary:\\n";
+    $code += "                primary,reference=signed_primary[node]\\n";
+    $code += "                applied=om.MVector(after[primary*4],after[primary*4+1],after[primary*4+2])\\n";
+    $code += "                if applied*reference<1-1e-7: raise RuntimeError('Source primary axis direction changed: '+node)\\n";
+    $code += "            if any(abs(matrix[12+k]-after[12+k])>1e-7 for k in range(3)):\\n";
+    $code += "                raise RuntimeError('Joint or attached object position changed: '+node)\\n";
+    $code += "        for mesh,points in mesh_points.items():\\n";
+    $code += "            after=om.MFnMesh(mtl_jm_path(mesh)).getPoints(om.MSpace.kWorld)\\n";
+    $code += "            if any(abs(p[k]-q[k])>1e-6*max(1,abs(p[k]),abs(q[k])) for p,q in zip(points,after) for k in range(3)):\\n";
+    $code += "                raise RuntimeError('Skin appearance changed: '+mesh)\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        failure=str(exc)\\n";
+    $code += "    finally:\\n";
+    $code += "        remaining=[node for node in mirrored_nodes if cmds.objExists(node)]\\n";
+    $code += "        if remaining: cmds.delete(remaining)\\n";
+    $code += "        if temporary and cmds.objExists(temporary): cmds.delete(temporary)\\n";
+    $code += "        cmds.select(selection,replace=True)\\n";
+    $code += "        cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo(); cmds.warning('Joint orientation mirror reverted: '+failure)\\n";
+    $code += "    else:\\n";
+    $code += "        print('Mirrored orientation on %d existing joints (%s); joint positions and skin preserved.'%(len(targets),'Behavior' if behavior else 'Orientation'))\\n";
+    $code += "mtl_mirror_joint_orient()\\n";
+    python("exec(\"" + $code + "\")");
+}
+
 global proc showMayaToolList()
 {
     string $windowName = "mayaToolListWindow";
@@ -1317,9 +2709,12 @@ global proc showMayaToolList()
 
     window
         -title "Maya Tool List"
-        -widthHeight 520 455
+        -widthHeight 580 640
         -sizeable true
         $windowName;
+
+    string $tabs = `tabLayout -innerMarginWidth 4 -innerMarginHeight 4`;
+    string $modelTab = `scrollLayout -childResizable true`;
 
     columnLayout
         -adjustableColumn true
@@ -1348,18 +2743,21 @@ global proc showMayaToolList()
         -label "Transform Reset and Freeze";
 
     button
+        -width 72
         -height 32
         -label "Reset"
         -annotation "Reset translate, rotate, scale, shear, and pivots on selected transform nodes."
         -command "mtlResetSelectedTransform;";
 
     button
+        -width 72
         -height 32
         -label "Freeze"
         -annotation "Freeze translate, rotate, and scale on selected transform nodes."
         -command "mtlFreezeSelectedTransform;";
 
     button
+        -width 72
         -height 32
         -label "F + R"
         -annotation "Freeze selected transform nodes, then reset transform channels and pivots."
@@ -1385,18 +2783,21 @@ global proc showMayaToolList()
         -label "Center Pivot and Bake";
 
     button
+        -width 72
         -height 32
         -label "Center"
         -annotation "Move selected transform pivots to the center."
         -command "mtlCenterSelectedPivot;";
 
     button
+        -width 72
         -height 32
         -label "Bake"
         -annotation "Bake selected transform pivots."
         -command "mtlBakeSelectedPivot;";
 
     button
+        -width 72
         -height 32
         -label "C + B"
         -annotation "Center selected transform pivots, then bake them."
@@ -1405,10 +2806,10 @@ global proc showMayaToolList()
     setParent ..;
 
     rowLayout
-        -numberOfColumns 2
-        -columnWidth2 260 72
-        -columnAttach2 "left" "left"
-        -columnAlign2 "left" "left"
+        -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -columnAlign4 "left" "left" "left" "left"
         -adjustableColumn 1;
 
     text
@@ -1416,12 +2817,29 @@ global proc showMayaToolList()
         -label "Pivot Direction";
 
     button
+        -width 72
         -height 32
         -label "Set"
         -annotation "Set pivot direction from the selected vertex, edge, or face."
         -command "mtlSetPivotDirectionFromComponent;";
 
     setParent ..;
+
+    text
+        -align "left"
+        -label "Select vertices, edges or faces in order. Set aligns and bakes axes.";
+    text
+        -align "left"
+        -label "1 item: normal / edge direction.";
+    text
+        -align "left"
+        -label "2 items: first to second = +Y.";
+    text
+        -align "left"
+        -label "3 items: first = -Y side, second = +Y side, third = +Z reference.";
+    text
+        -align "left"
+        -label "Select one at a time. Use Reset after Set to align to world axes.";
 
     separator -height 8 -style "in";
 
@@ -1430,10 +2848,10 @@ global proc showMayaToolList()
         -label "History";
 
     rowLayout
-        -numberOfColumns 3
-        -columnWidth3 260 72 72
-        -columnAttach3 "left" "left" "left"
-        -columnAlign3 "left" "left" "left"
+        -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -columnAlign4 "left" "left" "left" "left"
         -adjustableColumn 1;
 
     text
@@ -1441,12 +2859,14 @@ global proc showMayaToolList()
         -label "Delete History";
 
     button
+        -width 72
         -height 32
         -label "All"
         -annotation "Delete all construction history on selected transform nodes."
         -command "mtlDeleteSelectedHistory;";
 
     button
+        -width 72
         -height 32
         -label "NonDef"
         -annotation "Delete non-deformer history while preserving deformer history on selected transform nodes."
@@ -1455,10 +2875,10 @@ global proc showMayaToolList()
     setParent ..;
 
     rowLayout
-        -numberOfColumns 2
-        -columnWidth2 260 72
-        -columnAttach2 "left" "left"
-        -columnAlign2 "left" "left"
+        -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -columnAlign4 "left" "left" "left" "left"
         -adjustableColumn 1;
 
     text
@@ -1466,6 +2886,7 @@ global proc showMayaToolList()
         -label "Delete Intermediate Objects";
 
     button
+        -width 72
         -height 32
         -label "Delete"
         -annotation "Delete intermediate shape objects under selected transform nodes."
@@ -1480,10 +2901,10 @@ global proc showMayaToolList()
         -label "Mesh";
 
     rowLayout
-        -numberOfColumns 3
-        -columnWidth3 260 72 72
-        -columnAttach3 "left" "left" "left"
-        -columnAlign3 "left" "left" "left"
+        -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -columnAlign4 "left" "left" "left" "left"
         -adjustableColumn 1;
 
     text
@@ -1491,18 +2912,290 @@ global proc showMayaToolList()
         -label "Cleanup";
 
     button
+        -width 72
         -height 32
         -label "Cleanup"
         -annotation "Cleanup 5+ sided faces, lamina faces, and non-manifold geometry."
         -command "mtlCleanupSelectedModels;";
 
     button
+        -width 72
         -height 32
         -label "Select"
         -annotation "Select components that would be affected by cleanup without modifying geometry."
         -command "mtlSelectCleanupComponents;";
 
     setParent ..;
+
+    rowLayout
+        -numberOfColumns 2
+        -columnWidth2 420 72
+        -columnAttach2 "both" "left"
+        -adjustableColumn 1;
+
+    floatSliderGrp
+        -label "Proximity Threshold"
+        -field true
+        -minValue 0
+        -maxValue 10
+        -fieldMinValue 0
+        -fieldMaxValue 10000000
+        -precision 4
+        -value 0.01
+        -columnWidth3 160 80 160
+        -adjustableColumn 3
+        mtlCleanupThreshold;
+
+    button
+        -width 72
+        -height 32
+        -label "Reset"
+        -annotation "Reset proximity threshold to 0.01."
+        -command "floatSliderGrp -edit -value 0.01 mtlCleanupThreshold;";
+
+    setParent ..;
+
+    separator -height 8 -style "in";
+    setParent $tabs;
+    string $uvTab = `scrollLayout -childResizable true`;
+    columnLayout
+        -adjustableColumn true
+        -rowSpacing 8
+        -columnAttach "both" 8;
+    text -align "left" -label "UV";
+    rowLayout
+        -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -columnAlign4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Orient Shells (World)";
+    button
+        -width 72
+        -height 32
+        -label "Orient"
+        -annotation "Orient UV shells using world +Y as UV up; use +Z for horizontal shells."
+        -command "mtlOrientUVShellsWorld;";
+    setParent ..;
+
+    rowLayout -numberOfColumns 5
+        -columnWidth 1 260
+        -columnWidth 2 72 -columnWidth 3 72
+        -columnWidth 4 72 -columnWidth 5 72
+        -adjustableColumn 1;
+    text -align "left" -label "Distribute Shells (Order)";
+    button -width 72 -height 32 -label "Up"
+        -command "mtlDistributeUVShells Up;" mtlUVDistributeUp;
+    button -width 72 -height 32 -label "Down"
+        -command "mtlDistributeUVShells Down;" mtlUVDistributeDown;
+    button -width 72 -height 32 -label "Left"
+        -command "mtlDistributeUVShells Left;" mtlUVDistributeLeft;
+    button -width 72 -height 32 -label "Right"
+        -command "mtlDistributeUVShells Right;" mtlUVDistributeRight;
+    python("import maya.cmds as cmds; cmds.button('mtlUVDistributeUp', edit=True, label='Up ' + chr(8593)); cmds.button('mtlUVDistributeDown', edit=True, label='Down ' + chr(8595)); cmds.button('mtlUVDistributeLeft', edit=True, label='Left ' + chr(8592)); cmds.button('mtlUVDistributeRight', edit=True, label='Right ' + chr(8594))");
+    setParent ..;
+    floatFieldGrp -label "UV Padding" -numberOfFields 1
+        -value1 0.01 -precision 4
+        mtlUVPaddingValue;
+    checkBox -label "Pixel Padding" -value false
+        -changeCommand "mtlUpdateUVPaddingMode;" mtlUVPixelPadding;
+    intFieldGrp -label "Texture Size (px)" -numberOfFields 1
+        -value1 1024
+        -enable false mtlUVTextureSize;
+    floatFieldGrp -label "Padding (px)" -numberOfFields 1
+        -value1 10 -precision 2
+        -enable false mtlUVPaddingPixels;
+
+    separator -height 8 -style "in";
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Stack Mirrored Shells";
+    button -width 72 -height 32 -label "Stack"
+        -annotation "Match mirrored local-space vertices and copy reference UVs exactly."
+        -command "mtlStackMirroredUVShells;";
+    setParent ..;
+    radioButtonGrp -label "Mirror Axis (Local)" -numberOfRadioButtons 3
+        -labelArray3 "X" "Y" "Z" -select 1 mtlMirrorAxis;
+    floatFieldGrp -label "3D Match Tolerance" -numberOfFields 1
+        -value1 0.001 -precision 5 mtlMirrorTolerance;
+
+    separator -height 8 -style "in";
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "UV Check";
+    button -width 72 -height 32 -label "Check"
+        -annotation "Check selected models and select UV errors."
+        -command "mtlCheckUVs;";
+    setParent ..;
+    checkBox -label "Outside UV 0-1" -value true mtlUVCheckTile;
+    checkBox -label "Collapsed / Line-like UV Faces" -value true mtlUVCheckCollapsed;
+    checkBox -label "Shell Padding"
+        -value true mtlUVCheckPadding;
+    floatFieldGrp -label "Check UV Padding" -numberOfFields 1
+        -value1 0.01 -precision 4 mtlUVCheckPaddingValue;
+    checkBox -label "Check Pixel Padding" -value false
+        -changeCommand "mtlUpdateUVCheckPaddingMode;" mtlUVCheckPixelPadding;
+    intFieldGrp -label "Check Texture Size (px)" -numberOfFields 1
+        -value1 1024 -enable false mtlUVCheckTextureSize;
+    floatFieldGrp -label "Check Padding (px)" -numberOfFields 1
+        -value1 10 -precision 2 -enable false mtlUVCheckPaddingPixels;
+
+    setParent $tabs;
+    string $jointTab = `scrollLayout -childResizable true`;
+    columnLayout -adjustableColumn true -rowSpacing 8 -columnAttach "both" 8;
+    text -align "left" -label "Joint";
+    separator -height 8 -style "in";
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Joint Local Axes";
+    button -width 72 -height 32 -label "Show"
+        -annotation "Show local axes on selected joint hierarchies, or all joints when nothing is selected."
+        -command "mtlSetJointLocalAxes 1;";
+    button -width 72 -height 32 -label "Hide"
+        -annotation "Hide local axes on selected joint hierarchies, or all joints when nothing is selected."
+        -command "mtlSetJointLocalAxes 0;";
+    setParent ..;
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Bind Pose";
+    button -width 72 -height 32 -label "Delete"
+        -annotation "Delete bind pose nodes for selected bound joint hierarchies or skinned models."
+        -command "mtlManageBindPose 0;";
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Save the current pose as bind pose data, or recreate missing bind poses. Does not rebind the skin."
+        -command "mtlManageBindPose 1;";
+    setParent ..;
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Joint Rotation / Scale";
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Reset selected joints and descendants: rotate 0, scale 1. The pose and skin deformation will change."
+        -command "mtlResetJointChannels;";
+    button -width 72 -height 32 -label "To JO"
+        -annotation "Move Rotate into Joint Orient on selected joints and descendants, preserving pose, scale and skin weights."
+        -command "mtlJointRotationToOrient;";
+    setParent ..;
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Mirror Joint Orientation";
+    button -width 72 -height 32 -label "Apply"
+        -annotation "Use the source primary axis. Behavior compensates primary sign flips; secondary motion differs from native mirror behavior."
+        -command "mtlMirrorJointOrientation;";
+    setParent ..;
+    radioButtonGrp -label "Mirror Plane (World)" -numberOfRadioButtons 3
+        -labelArray3 "YZ (X)" "XZ (Y)" "XY (Z)" -select 1 mtlJointMirrorPlane;
+    radioButtonGrp -label "Source Direction" -numberOfRadioButtons 2
+        -labelArray2 "+ to -" "- to +" -select 1 mtlJointMirrorDirection;
+    radioButtonGrp -label "Mirror Function" -numberOfRadioButtons 2
+        -labelArray2 "Orientation" "Behavior" -select 1 mtlJointMirrorMode;
+    floatFieldGrp -label "Joint Match Tolerance" -numberOfFields 1
+        -value1 0.001 -precision 5 mtlJointMirrorTolerance;
+
+    setParent $tabs;
+    string $skinningTab = `scrollLayout -childResizable true`;
+    columnLayout -adjustableColumn true -rowSpacing 8 -columnAttach "both" 8;
+    text -align "left" -label "Skinning";
+    separator -height 8 -style "in";
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Skin Weight Check";
+    button -width 72 -height 32 -label "Scan"
+        -annotation "Find local weight discontinuities on selected bound models."
+        -command "python(\"mtl_skin_scan()\");";
+    button -width 72 -height 32 -label "Fix"
+        -annotation "Apply the current weight correction to list-selected vertices, then rescan."
+        -command "python(\"mtl_skin_apply('smooth')\");";
+    button -width 72 -height 32 -label "All + F"
+        -annotation "Select all weight-check results, apply Hammer, then rescan."
+        -command "python(\"mtl_skin_apply('smooth', True)\");";
+    setParent ..;
+    rowLayout -numberOfColumns 2 -columnWidth2 420 72 -adjustableColumn 1;
+    floatSliderGrp -label "Deviation Threshold" -field true
+        -minValue 0 -maxValue 1 -fieldMinValue 0 -fieldMaxValue 1
+        -precision 3 -value 0.25 -adjustableColumn 3
+        mtlSkinWeightThreshold;
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Reset deviation threshold to 0.25."
+        -command "floatSliderGrp -edit -value 0.25 mtlSkinWeightThreshold;";
+    setParent ..;
+    checkBox -label "Ignore Influence Locks" -value false
+        -annotation "Include locked influences in Scan; temporarily unlock for Hammer and restore lock states afterward."
+        mtlSkinIgnoreLocks;
+    separator -height 8 -style "in";
+    rowLayout -numberOfColumns 4
+        -columnWidth4 260 72 72 72
+        -columnAttach4 "left" "left" "left" "left"
+        -adjustableColumn 1;
+    text -align "left" -label "Skin Weight Symmetry";
+    button -width 72 -height 32 -label "Scan"
+        -annotation "Compare weights with Maya mirror: closest component / one to one."
+        -command "python(\"mtl_skin_symmetry_scan()\");";
+    button -width 72 -height 32 -label "Fix"
+        -annotation "Fix only list-selected symmetry candidates."
+        -command "python(\"mtl_skin_apply('symmetry')\");";
+    button -width 72 -height 32 -label "All + F"
+        -annotation "Select all symmetry results, fix them, then rescan."
+        -command "python(\"mtl_skin_apply('symmetry', True)\");";
+    setParent ..;
+    radioButtonGrp -label "Symmetry Axis (Local)" -numberOfRadioButtons 3
+        -labelArray3 "X" "Y" "Z" -select 1 mtlSkinSymmetryAxis;
+    radioButtonGrp -label "Copy Direction" -numberOfRadioButtons 2
+        -labelArray2 "+ to -" "- to +" -select 1 mtlSkinSymmetryDirection;
+    rowLayout -numberOfColumns 2 -columnWidth2 420 72 -adjustableColumn 1;
+    floatSliderGrp -label "Position Tolerance" -field true
+        -minValue 0.00001 -maxValue 0.1
+        -fieldMinValue 0.00001 -fieldMaxValue 10000000
+        -precision 5 -value 0.001 -adjustableColumn 3
+        mtlSkinSymmetryPosition;
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Reset position tolerance to 0.001."
+        -command "floatSliderGrp -edit -value 0.001 mtlSkinSymmetryPosition;";
+    setParent ..;
+    rowLayout -numberOfColumns 2 -columnWidth2 420 72 -adjustableColumn 1;
+    floatSliderGrp -label "Weight Tolerance" -field true
+        -minValue 0 -maxValue 1 -fieldMinValue 0 -fieldMaxValue 1
+        -precision 4 -value 0.01 -adjustableColumn 3
+        mtlSkinSymmetryWeight;
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Reset weight tolerance to 0.01."
+        -command "floatSliderGrp -edit -value 0.01 mtlSkinSymmetryWeight;";
+    setParent ..;
+
+    separator -height 8 -style "in";
+    text -align "left" -label "Meshes: 0 | Candidates: 0" mtlSkinWeightStatus;
+    textScrollList -height 240 -allowMultiSelection true
+        -selectCommand "python(\"mtl_skin_highlight()\");"
+        mtlSkinWeightResults;
+    rowLayout -numberOfColumns 2 -columnWidth2 260 72 -adjustableColumn 1;
+    text -align "left" -label "Result Selection";
+    button -width 72 -height 32 -label "All"
+        -annotation "Select all list entries and highlight their vertices."
+        -command "python(\"mtl_skin_select_all()\");";
+    setParent ..;
+    mtlInitSkinWeightCheck;
+    mtlInitSkinSymmetryCheck;
+    setParent $tabs;
+    tabLayout -edit
+        -tabLabel $modelTab "Modeling"
+        -tabLabel $uvTab "UV"
+        -tabLabel $jointTab "Joint"
+        -tabLabel $skinningTab "Skinning"
+        -selectTab $modelTab
+        $tabs;
 
     showWindow $windowName;
 }
