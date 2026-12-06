@@ -93,6 +93,352 @@ global proc int mtlArrayHasItem(string $items[], string $item)
     return 0;
 }
 
+global proc mtlInitTransformRuntime()
+{
+    string $code = "";
+    $code += "import math\\n";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.mel as mel\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "\\n";
+    $code += "MTL_PIVOT_SELECTION = globals().get('MTL_PIVOT_SELECTION', {'target': None, 'busy': False, 'callbacks': []})\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_pivot_target(clear=False):\\n";
+    $code += "    if clear:\\n";
+    $code += "        MTL_PIVOT_SELECTION['target'] = None\\n";
+    $code += "    uuid = MTL_PIVOT_SELECTION['target']\\n";
+    $code += "    nodes = cmds.ls(uuid, long=True) if uuid else []\\n";
+    $code += "    target = nodes[0] if len(nodes) == 1 else None\\n";
+    $code += "    if cmds.textField('mtlPivotTarget', exists=True):\\n";
+    $code += "        cmds.textField('mtlPivotTarget', edit=True, text=target or '(component owner)')\\n";
+    $code += "    return target\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_pivot_selection_changed(*args):\\n";
+    $code += "    if MTL_PIVOT_SELECTION['busy']:\\n";
+    $code += "        return\\n";
+    $code += "    selected = cmds.ls(orderedSelection=True, flatten=True, long=True) or []\\n";
+    $code += "    # Component mode can discard the target from Maya's active selection.\\n";
+    $code += "    # Remember the first object while reading component references separately.\\n";
+    $code += "    if selected and all('.' not in item for item in selected):\\n";
+    $code += "        if cmds.selectMode(q=True, object=True) or not MTL_PIVOT_SELECTION['target']:\\n";
+    $code += "            targets = mtl_transform_targets(selected[:1])\\n";
+    $code += "            MTL_PIVOT_SELECTION['target'] = cmds.ls(targets[0], uuid=True)[0] if targets else None\\n";
+    $code += "    elif not selected and cmds.selectMode(q=True, object=True) and not cmds.ls(hilite=True):\\n";
+    $code += "        MTL_PIVOT_SELECTION['target'] = None\\n";
+    $code += "    mtl_pivot_target()\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_pivot_remove_tracking():\\n";
+    $code += "    for callback in MTL_PIVOT_SELECTION['callbacks']:\\n";
+    $code += "        om.MMessage.removeCallback(callback)\\n";
+    $code += "    MTL_PIVOT_SELECTION['callbacks'] = []\\n";
+    $code += "    mtl_pivot_target(clear=True)\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_pivot_install_tracking(window):\\n";
+    $code += "    mtl_pivot_remove_tracking()\\n";
+    $code += "    MTL_PIVOT_SELECTION['callbacks'] = [\\n";
+    $code += "        om.MEventMessage.addEventCallback('SelectionChanged', mtl_pivot_selection_changed),\\n";
+    $code += "        om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeNew, lambda *args: mtl_pivot_target(clear=True)),\\n";
+    $code += "        om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeOpen, lambda *args: mtl_pivot_target(clear=True)),\\n";
+    $code += "    ]\\n";
+    $code += "    cmds.scriptJob(uiDeleted=[window, 'mtl_pivot_remove_tracking()'], runOnce=True)\\n";
+    $code += "    mtl_pivot_selection_changed()\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_transform_targets(selection):\\n";
+    $code += "    targets = []\\n";
+    $code += "    for item in selection:\\n";
+    $code += "        node = item.split('.')[0]\\n";
+    $code += "        if cmds.nodeType(node) != 'transform':\\n";
+    $code += "            parents = cmds.listRelatives(node, parent=True, fullPath=True) or []\\n";
+    $code += "            node = parents[0] if parents else node\\n";
+    $code += "        if cmds.nodeType(node) == 'transform' and node not in targets:\\n";
+    $code += "            targets.append(node)\\n";
+    $code += "    return sorted(targets, key=lambda n: n.count('|'))\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_transform_check(node, attrs):\\n";
+    $code += "    if cmds.referenceQuery(node, isNodeReferenced=True) or any(cmds.lockNode(node, q=True, lock=True)):\\n";
+    $code += "        raise RuntimeError('Referenced or locked node: ' + node)\\n";
+    $code += "    for attr in attrs:\\n";
+    $code += "        plug = node + '.' + attr\\n";
+    $code += "        if cmds.objExists(plug) and (cmds.getAttr(plug, lock=True) or not cmds.getAttr(plug, settable=True)):\\n";
+    $code += "            raise RuntimeError('Locked or driven attribute: ' + plug)\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_transform_components(node):\\n";
+    $code += "    result = []\\n";
+    $code += "    for shape in cmds.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True) or []:\\n";
+    $code += "        patterns = {'mesh': '.vtx[*]', 'nurbsCurve': '.cv[*]', 'nurbsSurface': '.cv[*][*]'}\\n";
+    $code += "        kind = cmds.nodeType(shape)\\n";
+    $code += "        if kind not in patterns:\\n";
+    $code += "            raise RuntimeError('Unsupported shape for pivot bake: ' + shape)\\n";
+    $code += "        mtl_transform_check(shape, [])\\n";
+    $code += "        sel = om.MSelectionList(); sel.add(shape)\\n";
+    $code += "        if om.MFnDagNode(sel.getDagPath(0)).isInstanced():\\n";
+    $code += "            raise RuntimeError('Instanced shape: ' + shape)\\n";
+    $code += "        history = cmds.listHistory(shape, pruneDagObjects=True) or []\\n";
+    $code += "        if any(cmds.objectType(n, isAType='geometryFilter') for n in history):\\n";
+    $code += "            raise RuntimeError('Deformed geometry is not supported for pivot bake: ' + shape)\\n";
+    $code += "        result.extend(cmds.ls(shape + patterns[kind], flatten=True, long=True) or [])\\n";
+    $code += "    return result\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_direction_unit(vector):\\n";
+    $code += "    if not all(math.isfinite(v) for v in vector) or vector.length() < 1e-10:\\n";
+    $code += "        raise RuntimeError('Reference points or axes do not define a direction.')\\n";
+    $code += "    return vector.normal()\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_direction_component(item):\\n";
+    $code += "    selection = om.MSelectionList(); selection.add(item)\\n";
+    $code += "    path, component = selection.getComponent(0)\\n";
+    $code += "    if not path.hasFn(om.MFn.kMesh):\\n";
+    $code += "        raise RuntimeError('Use polygon vertices, edges or faces: ' + item)\\n";
+    $code += "    fn = om.MFnMesh(path)\\n";
+    $code += "    ids = list(om.MFnSingleIndexedComponent(component).getElements())\\n";
+    $code += "    if len(ids) != 1:\\n";
+    $code += "        raise RuntimeError('Select each reference component individually.')\\n";
+    $code += "    index = ids[0]\\n";
+    $code += "    kind = component.apiType()\\n";
+    $code += "    if kind == om.MFn.kMeshVertComponent:\\n";
+    $code += "        vertices = [index]\\n";
+    $code += "        direction = fn.getVertexNormal(index, False, om.MSpace.kWorld)\\n";
+    $code += "    elif kind == om.MFn.kMeshEdgeComponent:\\n";
+    $code += "        vertices = list(fn.getEdgeVertices(index))\\n";
+    $code += "        direction = fn.getPoint(vertices[1], om.MSpace.kWorld) - fn.getPoint(vertices[0], om.MSpace.kWorld)\\n";
+    $code += "    elif kind == om.MFn.kMeshPolygonComponent:\\n";
+    $code += "        vertices = list(fn.getPolygonVertices(index))\\n";
+    $code += "        direction = fn.getPolygonNormal(index, om.MSpace.kWorld)\\n";
+    $code += "    else:\\n";
+    $code += "        raise RuntimeError('Use polygon vertices, edges or faces: ' + item)\\n";
+    $code += "    center = om.MVector()\\n";
+    $code += "    for vertex in vertices:\\n";
+    $code += "        center += om.MVector(fn.getPoint(vertex, om.MSpace.kWorld))\\n";
+    $code += "    return center / len(vertices), direction\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_direction_reference(selection):\\n";
+    $code += "    if not cmds.selectPref(q=True, trackSelectionOrder=True):\\n";
+    $code += "        raise RuntimeError('Enable Track Selection Order, clear selection, then select again in order.')\\n";
+    $code += "    explicit = bool(selection and '.' not in selection[0])\\n";
+    $code += "    remembered = mtl_pivot_target() if not explicit else None\\n";
+    $code += "    if not explicit and MTL_PIVOT_SELECTION['target'] and remembered is None:\\n";
+    $code += "        raise RuntimeError('The stored target no longer exists. Select the target again.')\\n";
+    $code += "    targets = mtl_transform_targets([remembered] if remembered else selection[:1])\\n";
+    $code += "    if len(targets) != 1:\\n";
+    $code += "        raise RuntimeError('Select the target transform first.')\\n";
+    $code += "    references = selection[1:] if explicit else selection\\n";
+    $code += "    if not references:\\n";
+    $code += "        raise RuntimeError('Select a reference object or one to three components after the target.')\\n";
+    $code += "    if len(references) == 1 and '.' not in references[0]:\\n";
+    $code += "        source = references[0]\\n";
+    $code += "        if cmds.nodeType(source) not in ('transform', 'joint'):\\n";
+    $code += "            raise RuntimeError('Reference object must be a transform or joint.')\\n";
+    $code += "        if source == targets[0]:\\n";
+    $code += "            raise RuntimeError('Target and reference must be different objects.')\\n";
+    $code += "        matrix = cmds.xform(source, q=True, ws=True, matrix=True)\\n";
+    $code += "        if abs(om.MMatrix(matrix).det4x4()) < 1e-12:\\n";
+    $code += "            raise RuntimeError('Reference object has a singular transform.')\\n";
+    $code += "        axes = [om.MVector(*matrix[i:i+3]) for i in (0, 4, 8)]\\n";
+    $code += "        units = [mtl_direction_unit(v) for v in axes]\\n";
+    $code += "        if abs((units[0] ^ units[1]) * units[2] - 1) > 1e-5:\\n";
+    $code += "            raise RuntimeError('Reference axes are sheared or reflected; use component references instead.')\\n";
+    $code += "    else:\\n";
+    $code += "        if not 1 <= len(references) <= 3 or any('.' not in item for item in references):\\n";
+    $code += "            raise RuntimeError('Use one reference object OR one to three polygon components.')\\n";
+    $code += "        samples = [mtl_direction_component(item) for item in references]\\n";
+    $code += "        y = mtl_direction_unit(samples[1][0] - samples[0][0] if len(samples) > 1 else samples[0][1])\\n";
+    $code += "        if len(samples) == 3:\\n";
+    $code += "            z_ref = samples[2][0] - samples[0][0]\\n";
+    $code += "            z = mtl_direction_unit(z_ref - y * (z_ref * y))\\n";
+    $code += "            x = mtl_direction_unit(y ^ z)\\n";
+    $code += "            z = mtl_direction_unit(x ^ y)\\n";
+    $code += "        else:\\n";
+    $code += "            rotation = om.MVector(0, 1, 0).rotateTo(y)\\n";
+    $code += "            x = om.MVector(1, 0, 0).rotateBy(rotation)\\n";
+    $code += "            z = om.MVector(0, 0, 1).rotateBy(rotation)\\n";
+    $code += "        units = [x, y, z]\\n";
+    $code += "    return targets, [list(v) for v in units]\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_transform_bake(node, frame=None):\\n";
+    $code += "    components = mtl_transform_components(node)\\n";
+    $code += "    positions = [cmds.pointPosition(c, world=True) for c in components]\\n";
+    $code += "    pivot = cmds.xform(node, q=True, ws=True, rotatePivot=True)\\n";
+    $code += "    children = cmds.listRelatives(node, allDescendents=True, fullPath=True, type='transform') or []\\n";
+    $code += "    children.sort(key=lambda n: n.count('|'))\\n";
+    $code += "    matrices = [(child, cmds.xform(child, q=True, ws=True, matrix=True)) for child in children]\\n";
+    $code += "    for child, matrix in matrices:\\n";
+    $code += "        mtl_transform_check(child, MTL_TRANSFORM_CHANNELS)\\n";
+    $code += "        if cmds.nodeType(child) != 'transform':\\n";
+    $code += "            raise RuntimeError('Joint descendants are not supported: ' + child)\\n";
+    $code += "    matrix = cmds.xform(node, q=True, ws=True, matrix=True)\\n";
+    $code += "    if frame is not None or (cmds.objExists(node + '.mtlHasPivotFrame') and cmds.getAttr(node + '.mtlHasPivotFrame')):\\n";
+    $code += "        axes = frame if frame is not None else [[cmds.getAttr(node + '.mtlPivotAxis' + a + b) for b in 'XYZ'] for a in 'XYZ']\\n";
+    $code += "        vectors = [om.MVector(*a) for a in axes]\\n";
+    $code += "        if any(abs(v.length() - 1) > 1e-5 for v in vectors) or abs((vectors[0] ^ vectors[1]) * vectors[2] - 1) > 1e-5:\\n";
+    $code += "            raise RuntimeError('Invalid pivot frame: ' + node)\\n";
+    $code += "        matrix = [value for axis in axes for value in axis + [0]] + [0, 0, 0, 1]\\n";
+    $code += "    elif cmds.objExists(node + '.mtlHasPivotDirection') and cmds.getAttr(node + '.mtlHasPivotDirection'):\\n";
+    $code += "        angles = [cmds.getAttr(node + '.mtlPivotDirection' + a) for a in 'XYZ']\\n";
+    $code += "        if cmds.currentUnit(q=True, angle=True) == 'deg':\\n";
+    $code += "            angles = [math.radians(a) for a in angles]\\n";
+    $code += "        matrix = list(om.MEulerRotation(*angles).asMatrix())\\n";
+    $code += "    matrix[12:15] = pivot\\n";
+    $code += "    if not all(math.isfinite(v) for v in matrix) or abs(om.MMatrix(matrix).det4x4()) < 1e-12:\\n";
+    $code += "        raise RuntimeError('Singular pivot matrix: ' + node)\\n";
+    $code += "    # Clear pivot compensation before assigning the final world matrix.\\n";
+    $code += "    for attr in MTL_PIVOT_CHANNELS:\\n";
+    $code += "        cmds.setAttr(node + '.' + attr, 0)\\n";
+    $code += "    cmds.xform(node, ws=True, matrix=matrix)\\n";
+    $code += "    actual_matrix = cmds.xform(node, q=True, ws=True, matrix=True)\\n";
+    $code += "    if max(abs(a-b) for a, b in zip(actual_matrix, matrix)) > 1e-6 * max(1.0, max(abs(v) for v in matrix)):\\n";
+    $code += "        raise RuntimeError('Transform matrix validation failed: ' + node)\\n";
+    $code += "    for child, child_matrix in matrices:\\n";
+    $code += "        cmds.xform(child, ws=True, matrix=child_matrix)\\n";
+    $code += "    for component, position in zip(components, positions):\\n";
+    $code += "        cmds.xform(component, ws=True, translation=position)\\n";
+    $code += "    tolerance = 1e-6 * max(1.0, max([abs(v) for p in positions for v in p] or [1.0]))\\n";
+    $code += "    if (om.MVector(*cmds.xform(node, q=True, ws=True, rotatePivot=True)) - om.MVector(*pivot)).length() > tolerance:\\n";
+    $code += "        raise RuntimeError('Pivot position validation failed: ' + node)\\n";
+    $code += "    for component, position in zip(components, positions):\\n";
+    $code += "        if (om.MVector(*cmds.pointPosition(component, world=True)) - om.MVector(*position)).length() > tolerance:\\n";
+    $code += "            raise RuntimeError('Geometry validation failed: ' + component)\\n";
+    $code += "    for child, child_matrix in matrices:\\n";
+    $code += "        actual = cmds.xform(child, q=True, ws=True, matrix=True)\\n";
+    $code += "        if max(abs(a-b) for a, b in zip(actual, child_matrix)) > tolerance:\\n";
+    $code += "            raise RuntimeError('Child transform validation failed: ' + child)\\n";
+    $code += "    for attr in ('mtlHasPivotDirection', 'mtlHasPivotFrame'):\\n";
+    $code += "        if cmds.objExists(node + '.' + attr):\\n";
+    $code += "            cmds.setAttr(node + '.' + attr, False)\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "MTL_PIVOT_CHANNELS = [base + axis for base in ('rotatePivot', 'scalePivot', 'rotatePivotTranslate', 'scalePivotTranslate') for axis in 'XYZ']\\n";
+    $code += "MTL_TRANSFORM_CHANNELS = [base + axis for base in ('translate', 'rotate', 'scale') for axis in 'XYZ'] + ['shearXY', 'shearXZ', 'shearYZ'] + MTL_PIVOT_CHANNELS\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_transform_run(action, explicit=None):\\n";
+    $code += "    selection = cmds.ls(orderedSelection=True, flatten=True, long=True) or cmds.ls(sl=True, flatten=True, long=True) or []\\n";
+    $code += "    opened = False\\n";
+    $code += "    try:\\n";
+    $code += "        frame = None\\n";
+    $code += "        targets = mtl_transform_targets(explicit if explicit is not None else selection)\\n";
+    $code += "        if not targets:\\n";
+    $code += "            raise RuntimeError('Select a transform or a supported component.')\\n";
+    $code += "        if not cmds.undoInfo(q=True, state=True):\\n";
+    $code += "            raise RuntimeError('Enable Undo before running transform tools.')\\n";
+    $code += "        if action == 'direction':\\n";
+    $code += "            targets, frame = mtl_direction_reference(selection)\\n";
+    $code += "        for node in targets:\\n";
+    $code += "            mtl_transform_check(node, MTL_TRANSFORM_CHANNELS + ['mtlHasPivotFrame', 'mtlHasPivotDirection'])\\n";
+    $code += "            path = om.MSelectionList(); path.add(node)\\n";
+    $code += "            if om.MFnDagNode(path.getDagPath(0)).isInstanced():\\n";
+    $code += "                raise RuntimeError('Instanced transform: ' + node)\\n";
+    $code += "            if action in ('bake', 'center_bake', 'direction'):\\n";
+    $code += "                mtl_transform_components(node)\\n";
+    $code += "                if cmds.listRelatives(node, allDescendents=True, type='joint'):\\n";
+    $code += "                    raise RuntimeError('Joint descendants are not supported for pivot bake: ' + node)\\n";
+    $code += "        cmds.undoInfo(openChunk=True, chunkName='MTL_' + action)\\n";
+    $code += "        opened = True\\n";
+    $code += "        MTL_PIVOT_SELECTION['busy'] = True\\n";
+    $code += "        # An undoable marker ensures rollback never undoes an earlier user edit.\\n";
+    $code += "        cmds.select(selection, replace=True) if selection else cmds.select(clear=True)\\n";
+    $code += "        for node in targets:\\n";
+    $code += "            if action in ('freeze', 'freeze_reset'):\\n";
+    $code += "                cmds.makeIdentity(node, apply=True, translate=True, rotate=True, scale=True, normal=0)\\n";
+    $code += "            if action in ('reset', 'freeze_reset'):\\n";
+    $code += "                for attr in MTL_TRANSFORM_CHANNELS:\\n";
+    $code += "                    cmds.setAttr(node + '.' + attr, 1 if attr.startswith('scale') and attr in ('scaleX', 'scaleY', 'scaleZ') else 0)\\n";
+    $code += "                for flag in ('mtlHasPivotFrame', 'mtlHasPivotDirection'):\\n";
+    $code += "                    if cmds.objExists(node + '.' + flag): cmds.setAttr(node + '.' + flag, False)\\n";
+    $code += "            if action in ('center', 'center_bake'):\\n";
+    $code += "                cmds.xform(node, centerPivots=True)\\n";
+    $code += "            if action in ('bake', 'center_bake', 'direction'):\\n";
+    $code += "                if frame is None:\\n";
+    $code += "                    mtl_transform_bake(node)\\n";
+    $code += "                else:\\n";
+    $code += "                    mtl_transform_bake(node, frame=frame)\\n";
+    $code += "        cmds.select(selection, replace=True) if selection else cmds.select(clear=True)\\n";
+    $code += "        cmds.undoInfo(closeChunk=True); opened = False\\n";
+    $code += "        print('MTL: {} completed on {} transform(s).'.format(action, len(targets)))\\n";
+    $code += "        return True\\n";
+    $code += "    except Exception as exc:\\n";
+    $code += "        if opened:\\n";
+    $code += "            cmds.undoInfo(closeChunk=True); opened = False\\n";
+    $code += "            cmds.undo()\\n";
+    $code += "        cmds.warning('MTL {}: {}'.format(action, exc))\\n";
+    $code += "        return False\\n";
+    $code += "    finally:\\n";
+    $code += "        MTL_PIVOT_SELECTION['busy'] = False\\n";
+    python("exec(\"" + $code + "\")");
+}
+
+global proc mtlPreparePivotDirection()
+{
+    string $selection[] = `ls -orderedSelection -flatten -long`;
+
+    if (size($selection) == 0) {
+        $selection = `ls -sl -flatten -long`;
+    }
+
+    if (size($selection) == 0) {
+        warning("Select a polygon vertex, edge, or face.");
+        error("Pivot direction preparation failed.");
+    }
+
+    string $target = `mtlGetTransformFromComponent $selection[0]`;
+
+    if ($target == "") {
+        warning("Could not find a transform from the selected component.");
+        error("Pivot direction preparation failed.");
+    }
+
+    mtlEnsurePivotDirectionAttrs $target;
+
+    select -replace $selection;
+
+    string $directionAttr = ($target + ".mtlPivotDirection");
+
+    int $directionMode = `mtlGetDirectionFromSelectedComponent $directionAttr`;
+
+    if (!$directionMode) {
+        warning("Could not read direction from the selected component.");
+        error("Pivot direction preparation failed.");
+    }
+
+    float $dirX = `getAttr ($target + ".mtlPivotDirectionX")`;
+    float $dirY = `getAttr ($target + ".mtlPivotDirectionY")`;
+    float $dirZ = `getAttr ($target + ".mtlPivotDirectionZ")`;
+    float $newRot[];
+
+    if ($directionMode == 2) {
+        $newRot[0] = $dirX;
+        $newRot[1] = $dirY;
+        $newRot[2] = $dirZ;
+    } else {
+        float $angleRot[] = `angleBetween -euler -vector1 0 1 0 -vector2 $dirX $dirY $dirZ`;
+        $newRot[0] = $angleRot[0];
+        $newRot[1] = $angleRot[1];
+        $newRot[2] = $angleRot[2];
+    }
+
+
+
+    if ($directionMode != 2) {
+        setAttr ($target + ".mtlHasPivotFrame") 0;
+    }
+
+    setAttr ($target + ".mtlHasPivotDirection") 1;
+    setAttr ($target + ".mtlPivotDirectionX") $newRot[0];
+    setAttr ($target + ".mtlPivotDirectionY") $newRot[1];
+    setAttr ($target + ".mtlPivotDirectionZ") $newRot[2];
+
+}
+
 global proc mtlResetOneTransform(string $node)
 {
     mtlSetAttr $node "translateX" 0;
@@ -138,104 +484,20 @@ global proc mtlResetOneTransform(string $node)
 
 global proc mtlResetSelectedTransform()
 {
-    string $selection[] = `ls -sl -long`;
-    string $targets[];
-    int $i;
-
-    for ($i = 0; $i < size($selection); $i++) {
-        string $node = $selection[$i];
-        string $target = "";
-
-        if (`nodeType $node` == "transform") {
-            $target = $node;
-        } else {
-            string $parents[] = `listRelatives -parent -fullPath $node`;
-
-            if (size($parents) > 0) {
-                if (`nodeType $parents[0]` == "transform") {
-                    $target = $parents[0];
-                }
-            }
-        }
-
-        if ($target != "") {
-            if (!`mtlArrayHasItem $targets $target`) {
-                $targets[size($targets)] = $target;
-            }
-        }
-    }
-
-    if (size($targets) == 0) {
-        warning("No transform nodes selected.");
-        return;
-    }
-
-    undoInfo -openChunk;
-
-    for ($i = 0; $i < size($targets); $i++) {
-        mtlResetOneTransform $targets[$i];
-    }
-
-    undoInfo -closeChunk;
-
-    print("Reset transform and pivots on " + size($targets) + " node(s).\n");
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('reset')");
 }
 
 global proc mtlFreezeSelectedTransform()
 {
-    string $selection[] = `ls -sl -long`;
-    string $targets[];
-    int $i;
-
-    for ($i = 0; $i < size($selection); $i++) {
-        string $node = $selection[$i];
-        string $target = "";
-
-        if (`nodeType $node` == "transform") {
-            $target = $node;
-        } else {
-            string $parents[] = `listRelatives -parent -fullPath $node`;
-
-            if (size($parents) > 0) {
-                if (`nodeType $parents[0]` == "transform") {
-                    $target = $parents[0];
-                }
-            }
-        }
-
-        if ($target != "") {
-            if (!`mtlArrayHasItem $targets $target`) {
-                $targets[size($targets)] = $target;
-            }
-        }
-    }
-
-    if (size($targets) == 0) {
-        warning("No transform nodes selected.");
-        return;
-    }
-
-    undoInfo -openChunk;
-
-    for ($i = 0; $i < size($targets); $i++) {
-        makeIdentity
-            -apply true
-            -translate true
-            -rotate true
-            -scale true
-            -normal false
-            $targets[$i];
-    }
-
-    undoInfo -closeChunk;
-
-    print("Froze transform on " + size($targets) + " node(s).\n");
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('freeze')");
 }
 
 global proc mtlFreezeThenResetSelectedTransform()
 {
-    mtlFreezeSelectedTransform;
-    mtlResetSelectedTransform;
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('freeze_reset')");
 }
 
 global proc mtlMoveShapePointsForPivotBake(string $node, float $offsetX, float $offsetY, float $offsetZ)
@@ -392,162 +654,14 @@ global proc mtlSetRotationKeepingShapeWorld(string $node, float $rotX, float $ro
 
 global proc mtlBakeOnePivotFrame(string $node)
 {
-    float $worldPivot[] = `xform -query -worldSpace -rotatePivot $node`;
-    float $pivotX = $worldPivot[0];
-    float $pivotY = $worldPivot[1];
-    float $pivotZ = $worldPivot[2];
-    float $xX = `getAttr ($node + ".mtlPivotAxisXX")`;
-    float $xY = `getAttr ($node + ".mtlPivotAxisXY")`;
-    float $xZ = `getAttr ($node + ".mtlPivotAxisXZ")`;
-    float $yX = `getAttr ($node + ".mtlPivotAxisYX")`;
-    float $yY = `getAttr ($node + ".mtlPivotAxisYY")`;
-    float $yZ = `getAttr ($node + ".mtlPivotAxisYZ")`;
-    float $zX = `getAttr ($node + ".mtlPivotAxisZX")`;
-    float $zY = `getAttr ($node + ".mtlPivotAxisZY")`;
-    float $zZ = `getAttr ($node + ".mtlPivotAxisZZ")`;
-    string $components[];
-    float $positions[];
-    string $shapes[] = `listRelatives -shapes -fullPath $node`;
-    int $i;
-    int $j;
-
-    for ($i = 0; $i < size($shapes); $i++) {
-        string $shape = $shapes[$i];
-
-        if (`objExists ($shape + ".intermediateObject")`) {
-            if (`getAttr ($shape + ".intermediateObject")`) {
-                continue;
-            }
-        }
-
-        string $type = `nodeType $shape`;
-        string $pattern = "";
-
-        if ($type == "mesh") {
-            $pattern = ($shape + ".vtx[*]");
-        } else if ($type == "nurbsCurve") {
-            $pattern = ($shape + ".cv[*]");
-        } else if ($type == "nurbsSurface") {
-            $pattern = ($shape + ".cv[*][*]");
-        }
-
-        if ($pattern != "") {
-            string $expanded[] = `ls -flatten $pattern`;
-
-            for ($j = 0; $j < size($expanded); $j++) {
-                float $pos[] = `pointPosition -world $expanded[$j]`;
-                int $index = size($components);
-                int $positionIndex = size($positions);
-
-                $components[$index] = $expanded[$j];
-                $positions[$positionIndex] = $pos[0];
-                $positionIndex = size($positions);
-                $positions[$positionIndex] = $pos[1];
-                $positionIndex = size($positions);
-                $positions[$positionIndex] = $pos[2];
-            }
-        } else {
-            warning("Skipped unsupported shape type for pivot frame bake: " + $shape);
-        }
-    }
-
-    xform
-        -worldSpace
-        -matrix
-        $xX $xY $xZ 0
-        $yX $yY $yZ 0
-        $zX $zY $zZ 0
-        $pivotX $pivotY $pivotZ 1
-        $node;
-
-    for ($i = 0; $i < size($components); $i++) {
-        int $posIndex = ($i * 3);
-        int $posIndexY = ($posIndex + 1);
-        int $posIndexZ = ($posIndex + 2);
-        float $relX = ($positions[$posIndex] - $pivotX);
-        float $relY = ($positions[$posIndexY] - $pivotY);
-        float $relZ = ($positions[$posIndexZ] - $pivotZ);
-        float $localX = (($relX * $xX) + ($relY * $xY) + ($relZ * $xZ));
-        float $localY = (($relX * $yX) + ($relY * $yY) + ($relZ * $yZ));
-        float $localZ = (($relX * $zX) + ($relY * $zY) + ($relZ * $zZ));
-
-        xform
-            -objectSpace
-            -translation
-            $localX
-            $localY
-            $localZ
-            $components[$i];
-    }
-
-    mtlSetAttr $node "rotatePivotX" 0;
-    mtlSetAttr $node "rotatePivotY" 0;
-    mtlSetAttr $node "rotatePivotZ" 0;
-
-    mtlSetAttr $node "scalePivotX" 0;
-    mtlSetAttr $node "scalePivotY" 0;
-    mtlSetAttr $node "scalePivotZ" 0;
-
-    mtlSetAttr $node "rotatePivotTranslateX" 0;
-    mtlSetAttr $node "rotatePivotTranslateY" 0;
-    mtlSetAttr $node "rotatePivotTranslateZ" 0;
-
-    mtlSetAttr $node "scalePivotTranslateX" 0;
-    mtlSetAttr $node "scalePivotTranslateY" 0;
-    mtlSetAttr $node "scalePivotTranslateZ" 0;
-
-    setAttr ($node + ".mtlHasPivotFrame") 0;
-    setAttr ($node + ".mtlHasPivotDirection") 0;
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('bake', [" + "'" + $node + "'" + "])");
 }
 
 global proc mtlBakeOnePivot(string $node)
 {
-    if (`objExists ($node + ".mtlHasPivotFrame")`) {
-        if (`getAttr ($node + ".mtlHasPivotFrame")`) {
-            mtlBakeOnePivotFrame $node;
-            return;
-        }
-    }
-
-    float $localPivot[] = `getAttr ($node + ".rotatePivot")`;
-    float $worldPivot[] = `xform -query -worldSpace -rotatePivot $node`;
-
-    mtlMoveShapePointsForPivotBake $node $localPivot[0] $localPivot[1] $localPivot[2];
-
-    xform
-        -worldSpace
-        -translation
-        $worldPivot[0]
-        $worldPivot[1]
-        $worldPivot[2]
-        $node;
-
-    mtlSetAttr $node "rotatePivotX" 0;
-    mtlSetAttr $node "rotatePivotY" 0;
-    mtlSetAttr $node "rotatePivotZ" 0;
-
-    mtlSetAttr $node "scalePivotX" 0;
-    mtlSetAttr $node "scalePivotY" 0;
-    mtlSetAttr $node "scalePivotZ" 0;
-
-    mtlSetAttr $node "rotatePivotTranslateX" 0;
-    mtlSetAttr $node "rotatePivotTranslateY" 0;
-    mtlSetAttr $node "rotatePivotTranslateZ" 0;
-
-    mtlSetAttr $node "scalePivotTranslateX" 0;
-    mtlSetAttr $node "scalePivotTranslateY" 0;
-    mtlSetAttr $node "scalePivotTranslateZ" 0;
-
-    if (`objExists ($node + ".mtlHasPivotDirection")`) {
-        if (`getAttr ($node + ".mtlHasPivotDirection")`) {
-            float $targetRotX = `getAttr ($node + ".mtlPivotDirectionX")`;
-            float $targetRotY = `getAttr ($node + ".mtlPivotDirectionY")`;
-            float $targetRotZ = `getAttr ($node + ".mtlPivotDirectionZ")`;
-
-            mtlSetRotationKeepingShapeWorld $node $targetRotX $targetRotY $targetRotZ;
-            setAttr ($node + ".mtlHasPivotDirection") 0;
-        }
-    }
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('bake', [" + "'" + $node + "'" + "])");
 }
 
 global proc string mtlGetTransformFromComponent(string $component)
@@ -890,169 +1004,26 @@ global proc int mtlGetDirectionFromSelectedComponent(string $resultAttr)
 
 global proc mtlSetPivotDirectionFromComponent()
 {
-    string $selection[] = `ls -orderedSelection -flatten -long`;
-
-    if (size($selection) == 0) {
-        $selection = `ls -sl -flatten -long`;
-    }
-
-    if (size($selection) == 0) {
-        warning("Select a polygon vertex, edge, or face.");
-        return;
-    }
-
-    string $target = `mtlGetTransformFromComponent $selection[0]`;
-
-    if ($target == "") {
-        warning("Could not find a transform from the selected component.");
-        return;
-    }
-
-    mtlEnsurePivotDirectionAttrs $target;
-
-    select -replace $selection;
-
-    string $directionAttr = ($target + ".mtlPivotDirection");
-
-    int $directionMode = `mtlGetDirectionFromSelectedComponent $directionAttr`;
-
-    if (!$directionMode) {
-        warning("Could not read direction from the selected component.");
-        return;
-    }
-
-    float $dirX = `getAttr ($target + ".mtlPivotDirectionX")`;
-    float $dirY = `getAttr ($target + ".mtlPivotDirectionY")`;
-    float $dirZ = `getAttr ($target + ".mtlPivotDirectionZ")`;
-    float $newRot[];
-
-    if ($directionMode == 2) {
-        $newRot[0] = $dirX;
-        $newRot[1] = $dirY;
-        $newRot[2] = $dirZ;
-    } else {
-        float $angleRot[] = `angleBetween -euler -vector1 0 1 0 -vector2 $dirX $dirY $dirZ`;
-        $newRot[0] = $angleRot[0];
-        $newRot[1] = $angleRot[1];
-        $newRot[2] = $angleRot[2];
-    }
-
-    undoInfo -openChunk;
-
-    if ($directionMode != 2) {
-        setAttr ($target + ".mtlHasPivotFrame") 0;
-    }
-
-    setAttr ($target + ".mtlHasPivotDirection") 1;
-    setAttr ($target + ".mtlPivotDirectionX") $newRot[0];
-    setAttr ($target + ".mtlPivotDirectionY") $newRot[1];
-    setAttr ($target + ".mtlPivotDirectionZ") $newRot[2];
-
-    mtlBakeOnePivot $target;
-
-    select -replace $selection;
-
-    undoInfo -closeChunk;
-
-    select -replace $selection;
-
-    print("Set pivot direction and baked it to transform channels.\n");
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('direction')");
 }
 
 global proc mtlCenterSelectedPivot()
 {
-    string $selection[] = `ls -sl -long`;
-    string $targets[];
-    int $i;
-
-    for ($i = 0; $i < size($selection); $i++) {
-        string $node = $selection[$i];
-        string $target = "";
-
-        if (`nodeType $node` == "transform") {
-            $target = $node;
-        } else {
-            string $parents[] = `listRelatives -parent -fullPath $node`;
-
-            if (size($parents) > 0) {
-                if (`nodeType $parents[0]` == "transform") {
-                    $target = $parents[0];
-                }
-            }
-        }
-
-        if ($target != "") {
-            if (!`mtlArrayHasItem $targets $target`) {
-                $targets[size($targets)] = $target;
-            }
-        }
-    }
-
-    if (size($targets) == 0) {
-        warning("No transform nodes selected.");
-        return;
-    }
-
-    undoInfo -openChunk;
-
-    for ($i = 0; $i < size($targets); $i++) {
-        xform -centerPivots $targets[$i];
-    }
-
-    undoInfo -closeChunk;
-
-    print("Centered pivot on " + size($targets) + " node(s).\n");
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('center')");
 }
 
 global proc mtlBakeSelectedPivot()
 {
-    string $selection[] = `ls -sl -long`;
-    string $targets[];
-    int $i;
-
-    for ($i = 0; $i < size($selection); $i++) {
-        string $node = $selection[$i];
-        string $target = "";
-
-        if (`nodeType $node` == "transform") {
-            $target = $node;
-        } else {
-            string $parents[] = `listRelatives -parent -fullPath $node`;
-
-            if (size($parents) > 0) {
-                if (`nodeType $parents[0]` == "transform") {
-                    $target = $parents[0];
-                }
-            }
-        }
-
-        if ($target != "") {
-            if (!`mtlArrayHasItem $targets $target`) {
-                $targets[size($targets)] = $target;
-            }
-        }
-    }
-
-    if (size($targets) == 0) {
-        warning("No transform nodes selected.");
-        return;
-    }
-
-    undoInfo -openChunk;
-
-    for ($i = 0; $i < size($targets); $i++) {
-        mtlBakeOnePivot $targets[$i];
-    }
-
-    undoInfo -closeChunk;
-
-    print("Baked pivot on " + size($targets) + " node(s).\n");
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('bake')");
 }
 
 global proc mtlCenterThenBakeSelectedPivot()
 {
-    mtlCenterSelectedPivot;
-    mtlBakeSelectedPivot;
+    mtlInitTransformRuntime;
+    python("mtl_transform_run('center_bake')");
 }
 
 global proc mtlDeleteSelectedHistory()
@@ -1147,173 +1118,232 @@ global proc mtlDeleteSelectedNonDeformerHistory()
 
 global proc mtlDeleteSelectedIntermediateObjects()
 {
-    string $selection[] = `ls -sl -long`;
-    string $targets[];
-    string $deleteShapes[];
-    int $i;
-
-    for ($i = 0; $i < size($selection); $i++) {
-        string $node = $selection[$i];
-        string $target = "";
-
-        if (`nodeType $node` == "transform") {
-            $target = $node;
-        } else {
-            string $parents[] = `listRelatives -parent -fullPath $node`;
-
-            if (size($parents) > 0) {
-                if (`nodeType $parents[0]` == "transform") {
-                    $target = $parents[0];
-                }
-            }
-        }
-
-        if ($target != "") {
-            if (!`mtlArrayHasItem $targets $target`) {
-                $targets[size($targets)] = $target;
-            }
-        }
-    }
-
-    if (size($targets) == 0) {
-        warning("No transform nodes selected.");
-        return;
-    }
-
-    for ($i = 0; $i < size($targets); $i++) {
-        string $shapes[] = `listRelatives -shapes -fullPath $targets[$i]`;
-        int $j;
-
-        for ($j = 0; $j < size($shapes); $j++) {
-            string $shape = $shapes[$j];
-
-            if (`objExists ($shape + ".intermediateObject")`) {
-                if (`getAttr ($shape + ".intermediateObject")`) {
-                    if (!`mtlArrayHasItem $deleteShapes $shape`) {
-                        $deleteShapes[size($deleteShapes)] = $shape;
-                    }
-                }
-            }
-        }
-    }
-
-    if (size($deleteShapes) == 0) {
-        warning("No intermediate objects found on selected nodes.");
-        return;
-    }
-
-    undoInfo -openChunk;
-    delete $deleteShapes;
-    undoInfo -closeChunk;
-
-    print("Deleted " + size($deleteShapes) + " intermediate object(s).\n");
+    string $code = "";
+    $code += "import maya.cmds as cmds\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "def mtl_intermediate_targets():\\n";
+    $code += "    targets=[]\\n";
+    $code += "    for item in cmds.ls(sl=True,long=True,objectsOnly=True) or []:\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        if cmds.objectType(node,isAType='transform'): target=node\\n";
+    $code += "        elif cmds.objectType(node,isAType='shape'):\\n";
+    $code += "            parents=cmds.listRelatives(node,parent=True,fullPath=True) or []\\n";
+    $code += "            target=parents[0] if parents else None\\n";
+    $code += "        else: target=None\\n";
+    $code += "        if target and target not in targets: targets.append(target)\\n";
+    $code += "    return targets\\n";
+    $code += "def mtl_intermediate_protection(shape):\\n";
+    $code += "    if not cmds.objExists(shape): return 'Shape no longer exists'\\n";
+    $code += "    if not cmds.getAttr(shape+'.intermediateObject'): return 'No longer intermediate'\\n";
+    $code += "    if cmds.referenceQuery(shape,isNodeReferenced=True): return 'Referenced node'\\n";
+    $code += "    if any(cmds.lockNode(shape,q=True,lock=True) or []): return 'Locked node'\\n";
+    $code += "    selection=om.MSelectionList(); selection.add(shape)\\n";
+    $code += "    if len(om.MDagPath.getAllPathsTo(selection.getDependNode(0)))>1: return 'Instanced shape'\\n";
+    $code += "    connections=cmds.listConnections(shape,connections=True,plugs=True,source=True,destination=True) or []\\n";
+    $code += "    for i in range(0,len(connections),2):\\n";
+    $code += "        local,other=connections[i:i+2]\\n";
+    $code += "        try:\\n";
+    $code += "            if cmds.getAttr(local,type=True)=='message' and cmds.getAttr(other,type=True)=='message': continue\\n";
+    $code += "            local_attr=local.split('.',1)[1]\\n";
+    $code += "            other_node=other.split('.',1)[0]\\n";
+    $code += "            other_attr=other.split('.',1)[1]\\n";
+    $code += "            if local_attr.startswith('instObjGroups') and cmds.nodeType(other_node)=='shadingEngine' and other_attr.startswith('dagSetMembers'): continue\\n";
+    $code += "            data_types={'mesh','nurbsCurve','nurbsSurface','lattice','subdiv','geometry'}\\n";
+    $code += "            geometry=(cmds.getAttr(local,type=True) in data_types or cmds.getAttr(other,type=True) in data_types or local_attr.split('[')[0] in ('inMesh','outMesh','worldMesh','create','local','worldSpace'))\\n";
+    $code += "            return ('Geometry connection: ' if geometry else 'Unclassified data connection: ')+local+' <-> '+other\\n";
+    $code += "        except RuntimeError:\\n";
+    $code += "            return 'Cannot classify connection: '+local+' <-> '+other\\n";
+    $code += "    return None\\n";
+    $code += "def mtl_delete_unused_intermediates():\\n";
+    $code += "    targets=mtl_intermediate_targets()\\n";
+    $code += "    if not targets:\\n";
+    $code += "        cmds.warning('Select model transforms or shapes.'); return\\n";
+    $code += "    shapes=[]\\n";
+    $code += "    for target in targets:\\n";
+    $code += "        for shape in cmds.listRelatives(target,shapes=True,fullPath=True) or []:\\n";
+    $code += "            if cmds.getAttr(shape+'.intermediateObject') and shape not in shapes: shapes.append(shape)\\n";
+    $code += "    protected=[]; candidates=[]; deleted=[]\\n";
+    $code += "    for shape in shapes:\\n";
+    $code += "        reason=mtl_intermediate_protection(shape)\\n";
+    $code += "        if reason: protected.append((shape,reason))\\n";
+    $code += "        else: candidates.append(shape)\\n";
+    $code += "    if candidates and not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before deleting intermediate shapes.'); return\\n";
+    $code += "    failure=None\\n";
+    $code += "    if candidates:\\n";
+    $code += "        cmds.undoInfo(openChunk=True,chunkName='Delete Unused Intermediate Shapes')\\n";
+    $code += "        try:\\n";
+    $code += "            cmds.select(cmds.ls(sl=True,long=True) or [],replace=True)\\n";
+    $code += "            for shape in candidates:\\n";
+    $code += "                # Recheck immediately before deletion; do not disconnect anything.\\n";
+    $code += "                reason=mtl_intermediate_protection(shape)\\n";
+    $code += "                if reason: protected.append((shape,reason)); continue\\n";
+    $code += "                cmds.delete(shape); deleted.append(shape)\\n";
+    $code += "        except RuntimeError as exc:\\n";
+    $code += "            failure=str(exc)\\n";
+    $code += "        finally: cmds.undoInfo(closeChunk=True)\\n";
+    $code += "        if failure:\\n";
+    $code += "            cmds.undo(); deleted=[]\\n";
+    $code += "    lines=['Deleted: %d'%len(deleted),'Protected: %d'%len(protected)]\\n";
+    $code += "    if not shapes: lines.append('No intermediate shapes found.')\\n";
+    $code += "    if failure: lines.append('Deletion reverted: '+failure)\\n";
+    $code += "    for shape,reason in protected: lines.append(shape+': '+reason)\\n";
+    $code += "    message=chr(10).join(lines)\\n";
+    $code += "    print(message)\\n";
+    $code += "    cmds.confirmDialog(title='Intermediate Shape Cleanup',message=message,button=['OK'])\\n";
+    $code += "mtl_delete_unused_intermediates()\\n";
+    python("exec(\"" + $code + "\")");
 }
 
 global proc mtlRunSelectedCleanup(int $doCleanup)
 {
     string $code = "";
+    $code += "import math\\n";
     $code += "import maya.cmds as cmds\\n";
-    $code += "import re\\n";
-    $code += "def uniq(items):\\n";
-    $code += "    out=[]\\n";
-    $code += "    for item in items:\\n";
-    $code += "        if item and item not in out:\\n";
-    $code += "            out.append(item)\\n";
-    $code += "    return out\\n";
-    $code += "def targets():\\n";
-    $code += "    sel=cmds.ls(sl=True,l=True) or []\\n";
-    $code += "    out=[]\\n";
-    $code += "    for node in sel:\\n";
-    $code += "        target=None\\n";
-    $code += "        if cmds.objExists(node) and cmds.nodeType(node)=='transform':\\n";
-    $code += "            target=node\\n";
-    $code += "        else:\\n";
-    $code += "            parents=cmds.listRelatives(node,p=True,f=True) or []\\n";
-    $code += "            if parents and cmds.nodeType(parents[0])=='transform':\\n";
-    $code += "                target=parents[0]\\n";
-    $code += "        if target and target not in out:\\n";
-    $code += "            out.append(target)\\n";
-    $code += "    return out\\n";
-    $code += "def mesh_shapes(target):\\n";
-    $code += "    shapes=cmds.listRelatives(target,s=True,f=True) or []\\n";
-    $code += "    out=[]\\n";
-    $code += "    for shape in shapes:\\n";
-    $code += "        if cmds.nodeType(shape)=='mesh' and cmds.objExists(shape+'.intermediateObject') and not cmds.getAttr(shape+'.intermediateObject'):\\n";
-    $code += "            out.append(shape)\\n";
-    $code += "    return out\\n";
-    $code += "def face_vertex_count(face):\\n";
-    $code += "    verts=cmds.polyListComponentConversion(face,ff=True,tv=True) or []\\n";
-    $code += "    verts=cmds.filterExpand(verts,sm=31) or []\\n";
-    $code += "    return len(verts)\\n";
-    $code += "def info_components(lines, suffix):\\n";
-    $code += "    found=[]\\n";
-    $code += "    pattern=r'\\\\S+\\\\.'+suffix+r'\\\\[\\\\d+\\\\]'\\n";
-    $code += "    for line in lines or []:\\n";
-    $code += "        found += re.findall(pattern,line)\\n";
-    $code += "    return found\\n";
-    $code += "def nearby_components():\\n";
+    $code += "import maya.api.OpenMaya as om\\n";
+    $code += "def mtl_cleanup_shapes():\\n";
+    $code += "    shapes=[]; seen=set()\\n";
+    $code += "    for item in cmds.ls(sl=True,long=True,objectsOnly=True) or []:\\n";
+    $code += "        node=item.split('.')[0]\\n";
+    $code += "        candidates=[node] if cmds.nodeType(node)=='mesh' else (cmds.listRelatives(node,shapes=True,fullPath=True,type='mesh') or [])\\n";
+    $code += "        for shape in candidates:\\n";
+    $code += "            uuid=cmds.ls(shape,uuid=True)[0]\\n";
+    $code += "            if uuid not in seen and not cmds.getAttr(shape+'.intermediateObject'):\\n";
+    $code += "                seen.add(uuid); shapes.append(shape)\\n";
+    $code += "    return shapes\\n";
+    $code += "def mtl_cleanup_mesh(shape):\\n";
+    $code += "    selection=om.MSelectionList(); selection.add(shape)\\n";
+    $code += "    return selection.getDagPath(0)\\n";
+    $code += "def mtl_cleanup_cycle(vertices):\\n";
+    $code += "    values=tuple(vertices)\\n";
+    $code += "    reverse=values[::-1]\\n";
+    $code += "    return min([values[i:]+values[:i] for i in range(len(values))]+[reverse[i:]+reverse[:i] for i in range(len(reverse))]) if values else ()\\n";
+    $code += "def mtl_cleanup_scan(shape):\\n";
+    $code += "    path=mtl_cleanup_mesh(shape)\\n";
+    $code += "    polygons=om.MItMeshPolygon(path)\\n";
+    $code += "    ngons=[]; lamina=[]; groups={}\\n";
+    $code += "    while not polygons.isDone():\\n";
+    $code += "        face=polygons.index(); vertices=list(polygons.getVertices())\\n";
+    $code += "        if len(vertices)>=5: ngons.append(face)\\n";
+    $code += "        if polygons.isLamina():\\n";
+    $code += "            lamina.append(face)\\n";
+    $code += "            # Repeated vertices make the face ambiguous; retain it for manual repair.\\n";
+    $code += "            if len(vertices)>=3 and len(set(vertices))==len(vertices):\\n";
+    $code += "                groups.setdefault(mtl_cleanup_cycle(vertices),[]).append(face)\\n";
+    $code += "        polygons.next()\\n";
+    $code += "    groups=[sorted(group) for group in groups.values() if len(group)>1]\\n";
+    $code += "    nm_edges=[]; edge_faces={}; split=set()\\n";
+    $code += "    edges=om.MItMeshEdge(path)\\n";
+    $code += "    while not edges.isDone():\\n";
+    $code += "        faces=list(edges.getConnectedFaces()); edge_faces[edges.index()]=faces\\n";
+    $code += "        if len(faces)>2:\\n";
+    $code += "            nm_edges.append(edges.index()); split.update((edges.vertexId(0),edges.vertexId(1)))\\n";
+    $code += "        edges.next()\\n";
+    $code += "    nm_vertices=[]\\n";
+    $code += "    vertices=om.MItMeshVertex(path)\\n";
+    $code += "    while not vertices.isDone():\\n";
+    $code += "        faces=set(vertices.getConnectedFaces())\\n";
+    $code += "        if faces:\\n";
+    $code += "            reached={next(iter(faces))}\\n";
+    $code += "            connected=[set(edge_faces[e]) for e in vertices.getConnectedEdges()]\\n";
+    $code += "            changed=True\\n";
+    $code += "            while changed:\\n";
+    $code += "                changed=False\\n";
+    $code += "                for fan in connected:\\n";
+    $code += "                    if fan & reached and not fan<=reached:\\n";
+    $code += "                        reached.update(fan); changed=True\\n";
+    $code += "            if reached!=faces or vertices.index() in split:\\n";
+    $code += "                nm_vertices.append(vertices.index()); split.add(vertices.index())\\n";
+    $code += "        vertices.next()\\n";
+    $code += "    return {'ngons':ngons,'lamina':lamina,'groups':groups,'edges':nm_edges,'vertices':nm_vertices,'split':sorted(split)}\\n";
+    $code += "def mtl_cleanup_components(shape,data):\\n";
+    $code += "    return [shape+'.f[%d]'%i for i in sorted(set(data['ngons']+data['lamina']))]+[shape+'.e[%d]'%i for i in data['edges']]+[shape+'.vtx[%d]'%i for i in data['vertices']]\\n";
+    $code += "def mtl_cleanup_counts(records):\\n";
+    $code += "    return tuple(sum(len(data[key]) for data in records.values()) for key in ('lamina','edges','vertices','ngons'))\\n";
+    $code += "def mtl_cleanup_nearby(shapes,threshold):\\n";
     $code += "    from math import floor\\n";
-    $code += "    threshold=cmds.floatSliderGrp('mtlCleanupThreshold',q=True,value=True)\\n";
-    $code += "    found=[]; count=0\\n";
-    $code += "    for target in targets():\\n";
-    $code += "        for shape in mesh_shapes(target):\\n";
-    $code += "            coords=cmds.xform(shape+'.vtx[*]',q=True,ws=True,t=True) or []\\n";
-    $code += "            points=[tuple(coords[i:i+3]) for i in range(0,len(coords),3)]\\n";
-    $code += "            cells={}; hits=set()\\n";
-    $code += "            for i,p in enumerate(points):\\n";
-    $code += "                key=tuple(int(floor(v/threshold)) for v in p) if threshold>0 else p\\n";
-    $code += "                neighbors=[(key[0]+x,key[1]+y,key[2]+z) for x in (-1,0,1) for y in (-1,0,1) for z in (-1,0,1)] if threshold>0 else [key]\\n";
-    $code += "                for cell in neighbors:\\n";
-    $code += "                    for j in cells.get(cell,[]):\\n";
-    $code += "                        if sum((p[k]-points[j][k])**2 for k in range(3))<=threshold*threshold:\\n";
-    $code += "                            hits.update((j,i))\\n";
-    $code += "                cells.setdefault(key,[]).append(i)\\n";
-    $code += "            found.extend(shape+'.vtx[%d]'%i for i in sorted(hits))\\n";
-    $code += "            count+=len(hits)\\n";
-    $code += "    return found,count\\n";
-    $code += "def collect():\\n";
-    $code += "    ngons=[]; lamina_all=[]; lamina_delete=[]; nonmanifold=[]; split_vertices=[]\\n";
-    $code += "    for target in targets():\\n";
-    $code += "        for shape in mesh_shapes(target):\\n";
-    $code += "            for face in cmds.ls(shape+'.f[*]',fl=True) or []:\\n";
-    $code += "                if face_vertex_count(face)>=5:\\n";
-    $code += "                    ngons.append(face)\\n";
-    $code += "            for line in cmds.polyInfo(shape,laminaFaces=True) or []:\\n";
-    $code += "                faces=re.findall(r'\\\\S+\\\\.f\\\\[\\\\d+\\\\]',line)\\n";
-    $code += "                lamina_all += faces\\n";
-    $code += "                if len(faces)>1:\\n";
-    $code += "                    lamina_delete += faces[1:]\\n";
-    $code += "                else:\\n";
-    $code += "                    lamina_delete += faces\\n";
-    $code += "            nm_edges=info_components(cmds.polyInfo(shape,nonManifoldEdges=True),'e')\\n";
-    $code += "            nm_verts=info_components(cmds.polyInfo(shape,nonManifoldVertices=True),'vtx')\\n";
-    $code += "            nonmanifold += nm_edges + nm_verts\\n";
-    $code += "            edge_verts=cmds.polyListComponentConversion(nm_edges,fe=True,tv=True) if nm_edges else []\\n";
-    $code += "            edge_verts=cmds.filterExpand(edge_verts,sm=31) or []\\n";
-    $code += "            split_vertices += nm_verts + edge_verts\\n";
-    $code += "    return uniq(ngons), uniq(lamina_all), uniq(lamina_delete), uniq(nonmanifold), uniq(split_vertices)\\n";
-    $code += "ngons, lamina_all, lamina_delete, nonmanifold, split_vertices = collect()\\n";
-    if ($doCleanup) {
-        $code += "if True:\\n";
-    } else {
-        $code += "if False:\\n";
-    }
-    $code += "    if ngons:\\n";
-    $code += "        cmds.polyTriangulate(ngons,ch=False)\\n";
-    $code += "    if lamina_delete:\\n";
-    $code += "        cmds.delete(lamina_delete)\\n";
-    $code += "    if split_vertices:\\n";
-    $code += "        cmds.polySplitVertex(split_vertices,ch=False)\\n";
-    $code += "    title='Cleanup Result'\\n";
-    $code += "else:\\n";
-    $code += "    nearby, near_count=nearby_components()\\n";
-    $code += "    select_items=uniq(ngons+lamina_all+nonmanifold+nearby)\\n";
-    $code += "    if select_items:\\n";
-    $code += "        cmds.select(select_items,r=True)\\n";
-    $code += "    title='Cleanup Target Components'\\n";
-    $code += "message='5+ sided faces: {0}\\\\nLamina faces: {1}\\\\nNon-manifold components: {2}'.format(len(ngons),len(lamina_all),len(nonmanifold))\\n";
-    $code += "if title=='Cleanup Target Components': message+='\\\\nNearby vertices: %d'%near_count\\n";
-    $code += "cmds.confirmDialog(title=title,message=message,button=['OK'],defaultButton='OK')\\n";
+    $code += "    found=[]\\n";
+    $code += "    for shape in shapes:\\n";
+    $code += "        points=om.MFnMesh(mtl_cleanup_mesh(shape)).getPoints(om.MSpace.kWorld)\\n";
+    $code += "        cells={}; hits=set()\\n";
+    $code += "        for i,p in enumerate(points):\\n";
+    $code += "            key=tuple(int(floor(p[k]/threshold)) for k in range(3)) if threshold>0 else tuple(p[k] for k in range(3))\\n";
+    $code += "            neighbors=[(key[0]+x,key[1]+y,key[2]+z) for x in (-1,0,1) for y in (-1,0,1) for z in (-1,0,1)] if threshold>0 else [key]\\n";
+    $code += "            for cell in neighbors:\\n";
+    $code += "                for j in cells.get(cell,[]):\\n";
+    $code += "                    if sum((p[k]-points[j][k])**2 for k in range(3))<=threshold*threshold: hits.update((i,j))\\n";
+    $code += "            cells.setdefault(key,[]).append(i)\\n";
+    $code += "        found.extend(shape+'.vtx[%d]'%i for i in sorted(hits))\\n";
+    $code += "    return found\\n";
+    $code += "def mtl_cleanup_protection(shape):\\n";
+    $code += "    if cmds.referenceQuery(shape,isNodeReferenced=True): return 'Referenced mesh'\\n";
+    $code += "    if any(cmds.lockNode(shape,q=True,lock=True) or []): return 'Locked mesh'\\n";
+    $code += "    if len(om.MDagPath.getAllPathsTo(mtl_cleanup_mesh(shape).node()))>1: return 'Instanced mesh'\\n";
+    $code += "    return None\\n";
+    $code += "def mtl_cleanup_select(components,shapes):\\n";
+    $code += "    if components:\\n";
+    $code += "        cmds.selectMode(component=True)\\n";
+    $code += "        cmds.selectType(polymeshVertex=True,polymeshEdge=True,polymeshFace=True)\\n";
+    $code += "        cmds.hilite(shapes,replace=True)\\n";
+    $code += "        cmds.select(list(dict.fromkeys(components)),replace=True)\\n";
+    $code += "    else: cmds.select(clear=True)\\n";
+    $code += "def mtl_cleanup_run(apply):\\n";
+    $code += "    shapes=mtl_cleanup_shapes()\\n";
+    $code += "    if not shapes:\\n";
+    $code += "        cmds.warning('Select polygon model transforms, shapes or components.'); return\\n";
+    $code += "    initial={shape:mtl_cleanup_scan(shape) for shape in shapes}\\n";
+    $code += "    counts=mtl_cleanup_counts(initial)\\n";
+    $code += "    if not apply:\\n";
+    $code += "        threshold=cmds.floatSliderGrp('mtlCleanupThreshold',q=True,value=True)\\n";
+    $code += "        if not math.isfinite(threshold) or threshold<0:\\n";
+    $code += "            cmds.warning('Proximity threshold must be non-negative.'); return\\n";
+    $code += "        nearby=mtl_cleanup_nearby(shapes,threshold)\\n";
+    $code += "        components=[c for shape,data in initial.items() for c in mtl_cleanup_components(shape,data)]+nearby\\n";
+    $code += "        mtl_cleanup_select(components,shapes)\\n";
+    $code += "        message=chr(10).join(['Lamina faces: %d'%counts[0],'Non-manifold edges: %d'%counts[1],'Non-manifold vertices: %d'%counts[2],'5+ sided faces: %d'%counts[3],'Nearby vertices: %d'%len(nearby)])\\n";
+    $code += "        cmds.confirmDialog(title='Cleanup Target Components',message=message,button=['OK'])\\n";
+    $code += "        return\\n";
+    $code += "    if not cmds.undoInfo(q=True,state=True):\\n";
+    $code += "        cmds.warning('Enable Undo before modifying topology.'); return\\n";
+    $code += "    protected={shape:reason for shape in shapes for reason in [mtl_cleanup_protection(shape)] if reason}\\n";
+    $code += "    editable=[shape for shape in shapes if shape not in protected]\\n";
+    $code += "    deleted=split_count=triangulated=0; failure=None\\n";
+    $code += "    selection=cmds.ls(sl=True,long=True) or []\\n";
+    $code += "    cmds.undoInfo(openChunk=True,chunkName='Cleanup Selected Meshes')\\n";
+    $code += "    try:\\n";
+    $code += "        cmds.select(selection,replace=True)\\n";
+    $code += "        for shape in editable:\\n";
+    $code += "            # Every stage obtains fresh component IDs from evaluated topology.\\n";
+    $code += "            data=mtl_cleanup_scan(shape)\\n";
+    $code += "            remove=sorted({i for group in data['groups'] for i in group[1:]})\\n";
+    $code += "            if remove:\\n";
+    $code += "                before=cmds.polyEvaluate(shape,face=True)\\n";
+    $code += "                cmds.delete([shape+'.f[%d]'%i for i in remove])\\n";
+    $code += "                deleted+=before-cmds.polyEvaluate(shape,face=True)\\n";
+    $code += "            data=mtl_cleanup_scan(shape)\\n";
+    $code += "            if data['split']:\\n";
+    $code += "                cmds.polySplitVertex([shape+'.vtx[%d]'%i for i in data['split']],constructionHistory=True)\\n";
+    $code += "                split_count+=len(data['split'])\\n";
+    $code += "            data=mtl_cleanup_scan(shape)\\n";
+    $code += "            if data['ngons']:\\n";
+    $code += "                cmds.polyTriangulate([shape+'.f[%d]'%i for i in data['ngons']],constructionHistory=True)\\n";
+    $code += "                triangulated+=len(data['ngons'])\\n";
+    $code += "        final={shape:mtl_cleanup_scan(shape) for shape in shapes}\\n";
+    $code += "        mtl_cleanup_select([c for shape,data in final.items() for c in mtl_cleanup_components(shape,data)],shapes)\\n";
+    $code += "    except RuntimeError as exc:\\n";
+    $code += "        failure=str(exc)\\n";
+    $code += "    finally: cmds.undoInfo(closeChunk=True)\\n";
+    $code += "    if failure:\\n";
+    $code += "        cmds.undo(); deleted=split_count=triangulated=0\\n";
+    $code += "        final={shape:mtl_cleanup_scan(shape) for shape in shapes}\\n";
+    $code += "    remaining=mtl_cleanup_counts(final)\\n";
+    $code += "    lines=['Lamina faces: Initially %d / Remaining %d'%(counts[0],remaining[0]),'Faces deleted: %d'%deleted,'Non-manifold edges: Initially %d / Remaining %d'%(counts[1],remaining[1]),'Non-manifold vertices: Initially %d / Remaining %d'%(counts[2],remaining[2]),'Vertices split: %d'%split_count,'5+ sided faces: Initially %d / Remaining %d'%(counts[3],remaining[3]),'Faces triangulated: %d'%triangulated]\\n";
+    $code += "    if failure: lines.append('Cleanup reverted: '+failure)\\n";
+    $code += "    for shape,reason in protected.items(): lines.append('Protected: '+shape+' | '+reason)\\n";
+    $code += "    message=chr(10).join(lines)\\n";
+    $code += "    print(message)\\n";
+    $code += "    cmds.confirmDialog(title='Cleanup Result',message=message,button=['OK'])\\n";
+    $code += ("mtl_cleanup_run(" + $doCleanup + ")\\n");
     python("exec(\"" + $code + "\")");
 }
 
@@ -1717,6 +1747,58 @@ global proc mtlCheckUVs()
     python("exec(\"" + $code + "\")");
 }
 
+global proc mtlSetJointRadius(float $radius)
+{
+    if ($radius <= 0) {
+        warning("Joint radius must be greater than zero.");
+        return;
+    }
+    if (!`undoInfo -query -state`) {
+        warning("Enable Undo before changing joint radius.");
+        return;
+    }
+    string $selection[] = `ls -selection -long`;
+    string $joints[];
+    if (size($selection) == 0) {
+        $joints = `ls -type "joint" -long`;
+    } else {
+        for ($node in $selection) {
+            if (`nodeType $node` != "joint") {
+                continue;
+            }
+            string $branch[] = `listRelatives -allDescendents -type "joint" -fullPath $node`;
+            $branch[size($branch)] = $node;
+            for ($joint in $branch) {
+                if (!`mtlArrayHasItem $joints $joint`) {
+                    $joints[size($joints)] = $joint;
+                }
+            }
+        }
+    }
+    if (size($joints) == 0) {
+        warning("Select joints, or clear selection to affect all scene joints.");
+        return;
+    }
+    int $changed = 0;
+    undoInfo -openChunk -chunkName "Set Joint Radius";
+    for ($joint in $joints) {
+        string $attr = ($joint + ".radius");
+        if (`referenceQuery -isNodeReferenced $joint`) {
+            warning("Skipped referenced joint: " + $joint);
+            continue;
+        }
+        if (`mtlCanSetAttr $attr`) {
+            if (!catchQuiet(`setAttr $attr $radius`)) {
+                $changed++;
+            } else {
+                warning("Could not change joint radius: " + $joint);
+            }
+        }
+    }
+    undoInfo -closeChunk;
+    print("Updated radius on " + $changed + " joint(s).\n");
+}
+
 global proc mtlSetJointLocalAxes(int $visible)
 {
     string $selection[] = `ls -selection -objectsOnly -long`;
@@ -1891,6 +1973,59 @@ global proc mtlInitSkinWeightCheck()
     $code += "    if count:\\n";
     $code += "        cmds.textScrollList('mtlSkinWeightResults',e=True,selectIndexedItem=list(range(1,count+1)))\\n";
     $code += "        mtl_skin_highlight()\\n";
+    $code += "def mtl_skin_clear_results():\\n";
+    $code += "    _mtl_skin_state['rows'] = []\\n";
+    $code += "    _mtl_skin_state['meshes'] = []\\n";
+    $code += "    cmds.textScrollList('mtlSkinWeightResults', edit=True, removeAll=True)\\n";
+    $code += "    cmds.text('mtlSkinWeightStatus', edit=True, label='Meshes: 0 | Candidates: 0')\\n";
+    $code += "\\n";
+    $code += "\\n";
+    $code += "def mtl_skin_update_results():\\n";
+    $code += "    rows = _mtl_skin_state['rows']\\n";
+    $code += "    if not rows:\\n";
+    $code += "        cmds.warning('Run Scan before updating the results list.')\\n";
+    $code += "        return\\n";
+    $code += "    selection = cmds.ls(sl=True, long=True, flatten=True) or []\\n";
+    $code += "    components = cmds.filterExpand(selection, selectionMask=(31, 32, 34), expand=True) if selection else []\\n";
+    $code += "    if not components:\\n";
+    $code += "        cmds.warning('Select polygon components in the viewport before updating the list.')\\n";
+    $code += "        return\\n";
+    $code += "    vertices = cmds.ls(cmds.polyListComponentConversion(components, toVertex=True), flatten=True, long=True) or []\\n";
+    $code += "    selected = set()\\n";
+    $code += "    for vertex in vertices:\\n";
+    $code += "        items = om.MSelectionList(); items.add(vertex)\\n";
+    $code += "        path, component = items.getComponent(0)\\n";
+    $code += "        uuid = om.MFnDependencyNode(path.node()).uuid().asString()\\n";
+    $code += "        for index in om.MFnSingleIndexedComponent(component).getElements():\\n";
+    $code += "            selected.add((uuid, index))\\n";
+    $code += "    kept = []\\n";
+    $code += "    labels = []\\n";
+    $code += "    stale = 0\\n";
+    $code += "    cache = {}\\n";
+    $code += "    symmetry = _mtl_skin_state.get('mode') == 'symmetry'\\n";
+    $code += "    for row in rows:\\n";
+    $code += "        if (row['uuid'], row['index']) not in selected:\\n";
+    $code += "            continue\\n";
+    $code += "        component = mtl_skin_resolve(row, cache)\\n";
+    $code += "        if component is None:\\n";
+    $code += "            stale += 1\\n";
+    $code += "            continue\\n";
+    $code += "        kept.append(row)\\n";
+    $code += "        if symmetry:\\n";
+    $code += "            pair = 'vtx[%d]' % row['pair'] if row['pair'] is not None else 'unmatched'\\n";
+    $code += "            labels.append('%.4f | %s <- %s | %s' % (row['score'], component, pair, row['influence']))\\n";
+    $code += "        else:\\n";
+    $code += "            labels.append('%.3f | %s | %s' % (row['score'], component, row['influence']))\\n";
+    $code += "    _mtl_skin_state['rows'] = kept\\n";
+    $code += "    _mtl_skin_state['meshes'] = list(dict.fromkeys(row['uuid'] for row in kept))\\n";
+    $code += "    cmds.textScrollList('mtlSkinWeightResults', edit=True, removeAll=True)\\n";
+    $code += "    if labels:\\n";
+    $code += "        cmds.textScrollList('mtlSkinWeightResults', edit=True, append=labels)\\n";
+    $code += "        cmds.textScrollList('mtlSkinWeightResults', edit=True, selectIndexedItem=list(range(1, len(kept) + 1)))\\n";
+    $code += "    mode = 'Symmetry' if symmetry else 'Weight Check'\\n";
+    $code += "    cmds.text('mtlSkinWeightStatus', edit=True, label='%s | Meshes: %d | Results: %d' % (mode, len(_mtl_skin_state['meshes']), len(kept)))\\n";
+    $code += "    if stale:\\n";
+    $code += "        cmds.warning('Stale results were removed. Scan again after topology or binding changes.')\\n";
     $code += "def mtl_skin_lock_indices(skin,cluster):\\n";
     $code += "    locked=[]\\n";
     $code += "    for physical,influence in enumerate(skin.influenceObjects()):\\n";
@@ -2166,11 +2301,9 @@ global proc mtlInitSkinSymmetryCheck()
     $code += "            uuid=cmds.ls(shape,uuid=True)[0]; skin_uuid=cmds.ls(cluster,uuid=True)[0]\\n";
     $code += "            meshes.append(uuid)\\n";
     $code += "            for i,j in pairs.items():\\n";
+    $code += "                if j is None: continue\\n";
     $code += "                original=[weights[i*count+k] for k in range(count)]\\n";
     $code += "                base={'uuid':uuid,'skin_uuid':skin_uuid,'count':mesh.numVertices,'topology':topology,'index':i,'shape':shape,'cluster':cluster,'pair':j}\\n";
-    $code += "                if j is None:\\n";
-    $code += "                    base.update(score=0.0,influence='No unique mirrored vertex',expected=None,values=None)\\n";
-    $code += "                    rows.append(base); continue\\n";
     $code += "                desired=expected[i]\\n";
     $code += "                if not all(math.isfinite(v) and v>=0 for v in original+desired):\\n";
     $code += "                    base.update(score=0.0,influence='Invalid weights',expected=None,values=None); rows.append(base); continue\\n";
@@ -2343,6 +2476,12 @@ global proc mtlManageBindPose(int $reset)
     $code += "        print(('Reset' if reset else 'Deleted')+' %d bind pose node(s).'%len(changed))\\n";
     $code += ("mtl_manage_bind_pose(" + $reset + ")\\n");
     python("exec(\"" + $code + "\")");
+}
+
+global proc mtlCreateJointAtSelectionCenter()
+{
+    python("import maya.cmds as cmds");
+    python("exec(\"def mtl_create_center_joint():\\n    selection = cmds.ls(sl=True, long=True, flatten=True) or []\\n    if not selection:\\n        cmds.warning('Select objects or components.'); return\\n    if not cmds.undoInfo(q=True, state=True):\\n        cmds.warning('Enable Undo before creating a joint.'); return\\n    try:\\n        bounds = cmds.exactWorldBoundingBox(selection, ignoreInvisible=False)\\n        center = [(bounds[i] + bounds[i+3]) * 0.5 for i in range(3)]\\n    except RuntimeError as exc:\\n        cmds.warning(str(exc)); return\\n    cmds.undoInfo(openChunk=True, chunkName='Create Joint at Selection Center')\\n    try:\\n        cmds.select(clear=True)\\n        joint = cmds.joint(position=center)\\n    except Exception as exc:\\n        cmds.undoInfo(closeChunk=True)\\n        cmds.undo()\\n        cmds.warning(str(exc)); return\\n    cmds.undoInfo(closeChunk=True)\\n    return joint\\nmtl_create_center_joint()\")");
 }
 
 global proc mtlResetJointChannels()
@@ -2825,9 +2964,20 @@ global proc showMayaToolList()
 
     setParent ..;
 
+    rowLayout -numberOfColumns 3 -columnWidth3 70 420 72 -adjustableColumn 2;
+    text -align "left" -label "Target";
+    textField -editable false -text "(component owner)" mtlPivotTarget;
+    button -width 72 -height 32 -label "Clear"
+        -annotation "Clear the stored target and use the component owner."
+        -command "python(\"mtl_pivot_target(clear=True)\");";
+    setParent ..;
     text
         -align "left"
-        -label "Select vertices, edges or faces in order. Set aligns and bakes axes.";
+        -label "Select target first; it remains the target in component mode.";
+    text -align "left"
+        -label "Or select target object first, then a reference object or components.";
+    text -align "left"
+        -label "Object reference: copy world axes only; keep target pivot position.";
     text
         -align "left"
         -label "1 item: normal / edge direction.";
@@ -3049,6 +3199,23 @@ global proc showMayaToolList()
     columnLayout -adjustableColumn true -rowSpacing 8 -columnAttach "both" 8;
     text -align "left" -label "Joint";
     separator -height 8 -style "in";
+    rowLayout -numberOfColumns 3 -columnWidth3 420 72 72 -adjustableColumn 1;
+    floatSliderGrp -label "Joint Radius" -field true
+        -minValue 0.01 -maxValue 10 -fieldMinValue 0.001 -fieldMaxValue 10000
+        -precision 3 -value 0.5 -adjustableColumn 3 mtlJointRadius;
+    button -width 72 -height 32 -label "Apply"
+        -annotation "Set joint radius for selected joint hierarchies, or all scene joints when nothing is selected."
+        -command "mtlSetJointRadius(`floatSliderGrp -query -value mtlJointRadius`);";
+    button -width 72 -height 32 -label "Reset"
+        -annotation "Reset the radius input to 0.5. Use Apply to update joints."
+        -command "floatSliderGrp -edit -value 0.5 mtlJointRadius;";
+    setParent ..;
+    rowLayout -numberOfColumns 2 -columnWidth2 260 72 -adjustableColumn 1;
+    text -align "left" -label "Joint at Selection Center";
+    button -width 72 -height 32 -label "Create"
+        -annotation "Create one unparented joint at the world bounding-box center of the selection."
+        -command "mtlCreateJointAtSelectionCenter;";
+    setParent ..;
     rowLayout -numberOfColumns 4
         -columnWidth4 260 72 72 72
         -columnAttach4 "left" "left" "left" "left"
@@ -3180,11 +3347,17 @@ global proc showMayaToolList()
     textScrollList -height 240 -allowMultiSelection true
         -selectCommand "python(\"mtl_skin_highlight()\");"
         mtlSkinWeightResults;
-    rowLayout -numberOfColumns 2 -columnWidth2 260 72 -adjustableColumn 1;
+    rowLayout -numberOfColumns 4 -columnWidth4 260 72 72 72 -adjustableColumn 1;
     text -align "left" -label "Result Selection";
     button -width 72 -height 32 -label "All"
         -annotation "Select all list entries and highlight their vertices."
         -command "python(\"mtl_skin_select_all()\");";
+    button -width 72 -height 32 -label "Update"
+        -annotation "Keep only Scan results matching the selected viewport components."
+        -command "python(\"mtl_skin_update_results()\");";
+    button -width 72 -height 32 -label "Clear"
+        -annotation "Clear the results list without changing viewport selection or weights."
+        -command "python(\"mtl_skin_clear_results()\");";
     setParent ..;
     mtlInitSkinWeightCheck;
     mtlInitSkinSymmetryCheck;
@@ -3197,6 +3370,8 @@ global proc showMayaToolList()
         -selectTab $modelTab
         $tabs;
 
+    mtlInitTransformRuntime;
+    python("mtl_pivot_install_tracking('mayaToolListWindow')");
     showWindow $windowName;
 }
 
